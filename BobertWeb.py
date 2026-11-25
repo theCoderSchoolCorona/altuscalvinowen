@@ -712,6 +712,10 @@ PAGE = r"""<!doctype html>
   .msg .body blockquote { background:none; border-left:6px solid #ffb703; margin:0 0 var(--ln); padding:0 0 0 16px; color:#555; }
   .msg .body :is(.codewrap, pre, table, .graph, img, .runout, .examples) { margin-top:var(--ln); margin-bottom:var(--ln); }
   .msg .body .katex { font-size:1.05em; }
+  /* grid snapping: JS pads every block so the next row always starts on a ruled line (no margin merging in flex) */
+  .msg .body, .msg .graphs { display:flex; flex-direction:column; }
+  .msg .body > *, .msg .graphs > * { flex:none; margin-top:0; }
+  .msg .tools { margin:0; } .msg .tools:empty { display:none; }
   .msg.flash { animation:highlight 1.4s ease-out; }
   @keyframes highlight { 0%,30% { background:rgba(255,242,90,.65); } 100% { background:none; } }
   .examples button { font-family:"Comic Sans MS","Chalkboard SE",cursive; }
@@ -1285,6 +1289,37 @@ function markdown(text) {
   flush();
   return out.join("\n");
 }
+
+/* ---------- keep the writing between the ruled lines ---------- */
+function lineH() { return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--ln")) || 36; }
+function snapGroup(parent, ln, gap, extraAfter) {
+  if (!parent) return;
+  const kids = [...parent.children].filter(c => getComputedStyle(c).display !== "none" && c.getBoundingClientRect().height > 0);
+  kids.forEach((c, i) => {
+    c.style.marginTop = "0"; c.style.marginBottom = "0";
+    const h = c.getBoundingClientRect().height;
+    let mb = Math.ceil(h / ln - 0.02) * ln - h;           // pad up to the next ruled line
+    if (i < kids.length - 1) mb += gap;                   // one blank row between blocks
+    if (extraAfter && extraAfter(c)) mb += ln;
+    c.style.marginBottom = mb.toFixed(2) + "px";
+  });
+}
+function snapGrid() {
+  const ln = lineH();
+  for (const msg of log.querySelectorAll(".msg")) {
+    snapGroup(msg.querySelector(".body"), ln, ln);
+    snapGroup(msg.querySelector(".graphs"), ln, ln);
+    const g = msg.querySelector(".graphs");
+    snapGroup(msg, ln, 0, c => c.classList.contains("body") && g && g.children.length > 0);
+  }
+}
+let snapQueued = false;
+function snapSoon() { if (snapQueued) return; snapQueued = true; requestAnimationFrame(() => { snapQueued = false; snapGrid(); }); }
+new MutationObserver(snapSoon).observe(log, { childList: true, subtree: true, characterData: true });
+new ResizeObserver(snapSoon).observe(log);
+log.addEventListener("load", snapSoon, true);
+window.addEventListener("resize", snapSoon);
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(snapSoon);
 
 /* ---------- chat rendering ---------- */
 function addMsg(kind, label) {
