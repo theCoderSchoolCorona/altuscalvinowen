@@ -57,7 +57,7 @@ except ImportError:
 # ==============================================================================
 # 1. CONFIGURATION & THEME (Edit these dictionaries to customize behavior/look)
 # ==============================================================================
-import keys
+import os
 AGENT_CONFIG: Dict[str, Any] = {
     "name": "Bobert",
     "instructions": (
@@ -74,7 +74,7 @@ AGENT_CONFIG: Dict[str, Any] = {
     ),
     "model": "thinkingmachines/inkling-2-mini",
     "base_url": "https://openrouter.ai/api/v1",
-    "api_key": keys.api_key,
+    "api_key": os.getenv("API_KEY"),
     "keep_history": True,
 }
 
