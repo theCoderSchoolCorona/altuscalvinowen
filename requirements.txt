@@ -1,0 +1,8 @@
+openai-agents
+openai
+ddgs
+fastapi
+uvicorn
+matplotlib
+numpy
+pillow
