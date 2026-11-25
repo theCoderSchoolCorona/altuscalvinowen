@@ -19,10 +19,8 @@ import math
 import os
 import re
 import threading
-import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import filedialog, font as tkfont
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import agents
