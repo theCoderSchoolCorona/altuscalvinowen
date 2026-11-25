@@ -692,20 +692,21 @@ PAGE = r"""<!doctype html>
            linear-gradient(90deg, transparent calc(var(--ml) - 3px), #ff8a8a calc(var(--ml) - 3px) var(--ml), transparent var(--ml)),
            repeating-linear-gradient(transparent 0 calc(var(--ln) - 3px), #9fd2ff calc(var(--ln) - 3px) var(--ln)),
            #fffef6;
-         background-attachment:local; background-position:0 0, 0 -7px, 0 0;       /* paper scrolls with the writing */
+         background-attachment:local; background-position:0 0, 0 0, 0 0;          /* paper scrolls with the writing; each rule sits under a row of text */
          padding:var(--ln) 26px var(--ln) calc(var(--ml) + 20px); }
   .msg, .msg.bot, .msg.you, .msg.err { background:none; border:none; box-shadow:none; border-radius:0; padding:0;
          margin:0 auto var(--ln); transform:none; }
   .msg:nth-child(odd), .msg:nth-child(even) { transform:none; }
   .msg.you { margin-left:auto; margin-right:auto; padding-left:28px; }
-  .msg .who { font:22px/var(--ln) var(--hand); letter-spacing:.05em; text-shadow:none; margin:0; }
-  .msg .body { font-size:25px; line-height:var(--ln); }
+  .msg .who { font:21px/var(--ln) var(--hand); letter-spacing:.05em; text-shadow:none; margin:0; position:relative; top:-3px; }
+  .msg .body { font-size:24px; line-height:var(--ln); }
+  .msg .body :is(p,li,h1,h2,h3,h4,blockquote) { position:relative; top:-3px; }          /* lift the writing off the rule */
   .msg .body :is(p,li,h1,h2,h3,h4,blockquote,strong,em,b,i,a,del,td,th,summary) { font-family:var(--hand); }
   .msg.bot .body { color:var(--ink-bot); } .msg.you .body { color:var(--ink-you); } .msg.err .body { color:#d32f2f; }
   .msg .body :is(p,li,h1,h2,h3,h4,blockquote) { filter:url(#crayon); color:inherit; line-height:var(--ln); }
   .msg .body p { margin:0 0 var(--ln); } .msg .body p:last-child { margin-bottom:0; }
   .msg .body :is(ul,ol) { margin:0 0 var(--ln); padding-left:34px; } .msg .body li { margin:0; }
-  .msg .body :is(h1,h2,h3,h4) { margin:0; font-size:30px; line-height:var(--ln); color:#d62828; text-decoration:underline wavy #ffb703 2px; text-underline-offset:5px; }
+  .msg .body :is(h1,h2,h3,h4) { margin:0; font-size:27px; line-height:var(--ln); color:#d62828; text-decoration:underline wavy #ffb703 2px; text-underline-offset:5px; }
   .msg .body strong, .msg .body b { color:#d9480f; } .msg .body em, .msg .body i { color:#2b8a3e; }
   .msg .body a { color:#7b2cbf; }
   .msg .body blockquote { background:none; border-left:6px solid #ffb703; margin:0 0 var(--ln); padding:0 0 0 16px; color:#555; }
@@ -750,8 +751,8 @@ PAGE = r"""<!doctype html>
     header button { padding:3px 10px; font-size:13px; border-width:3px; box-shadow:2px 2px 0 var(--ink); }
     :root { --ln:30px; --ml:34px; }
     #log { padding:var(--ln) 10px var(--ln) calc(var(--ml) + 10px); }
-    .msg .body { font-size:21px; } .msg .who { font-size:18px; }
-    .msg .body :is(h1,h2,h3,h4) { font-size:25px; }
+    .msg .body { font-size:20px; } .msg .who { font-size:17px; }
+    .msg .body :is(h1,h2,h3,h4) { font-size:23px; }
     .msg.you { padding-left:10px; }
     #composer { gap:8px; padding-top:8px; }
     #attach { height:46px; padding:0 10px; }
