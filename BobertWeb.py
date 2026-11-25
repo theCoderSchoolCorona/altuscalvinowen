@@ -498,6 +498,9 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>__NAME__</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Patrick+Hand&family=Gochi+Hand&display=swap">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
 <style>
@@ -682,6 +685,36 @@ PAGE = r"""<!doctype html>
   #startclose { --bb:#fff; margin-top:22px; font-size:15px; display:none; }
   @media (max-width:640px) { #subjgrid { grid-template-columns:repeat(2,minmax(130px,1fr)); } }
 
+  /* ===== Handwritten answers: crayon on the lined notebook paper ===== */
+  :root { --ln:36px; --ml:57px; --hand:"Patrick Hand","Gochi Hand","Segoe Print","Bradley Hand","Chalkboard SE","Comic Sans MS",cursive; }
+  #log { --ink-bot:#1c4fb5; --ink-you:#c2185b;
+         background:
+           linear-gradient(90deg, transparent calc(var(--ml) - 3px), #ff8a8a calc(var(--ml) - 3px) var(--ml), transparent var(--ml)),
+           repeating-linear-gradient(transparent 0 calc(var(--ln) - 3px), #9fd2ff calc(var(--ln) - 3px) var(--ln)),
+           #fffef6;
+         background-attachment:local; background-position:0 0, 0 -7px, 0 0;       /* paper scrolls with the writing */
+         padding:var(--ln) 26px var(--ln) calc(var(--ml) + 20px); }
+  .msg, .msg.bot, .msg.you, .msg.err { background:none; border:none; box-shadow:none; border-radius:0; padding:0;
+         margin:0 auto var(--ln); transform:none; }
+  .msg:nth-child(odd), .msg:nth-child(even) { transform:none; }
+  .msg.you { margin-left:auto; margin-right:auto; padding-left:28px; }
+  .msg .who { font:22px/var(--ln) var(--hand); letter-spacing:.05em; text-shadow:none; margin:0; }
+  .msg .body { font-size:25px; line-height:var(--ln); }
+  .msg .body :is(p,li,h1,h2,h3,h4,blockquote,strong,em,b,i,a,del,td,th,summary) { font-family:var(--hand); }
+  .msg.bot .body { color:var(--ink-bot); } .msg.you .body { color:var(--ink-you); } .msg.err .body { color:#d32f2f; }
+  .msg .body :is(p,li,h1,h2,h3,h4,blockquote) { filter:url(#crayon); color:inherit; line-height:var(--ln); }
+  .msg .body p { margin:0 0 var(--ln); } .msg .body p:last-child { margin-bottom:0; }
+  .msg .body :is(ul,ol) { margin:0 0 var(--ln); padding-left:34px; } .msg .body li { margin:0; }
+  .msg .body :is(h1,h2,h3,h4) { margin:0; font-size:30px; line-height:var(--ln); color:#d62828; text-decoration:underline wavy #ffb703 2px; text-underline-offset:5px; }
+  .msg .body strong, .msg .body b { color:#d9480f; } .msg .body em, .msg .body i { color:#2b8a3e; }
+  .msg .body a { color:#7b2cbf; }
+  .msg .body blockquote { background:none; border-left:6px solid #ffb703; margin:0 0 var(--ln); padding:0 0 0 16px; color:#555; }
+  .msg .body :is(.codewrap, pre, table, .graph, img, .runout, .examples) { margin-top:var(--ln); margin-bottom:var(--ln); }
+  .msg .body .katex { font-size:1.05em; }
+  .msg.flash { animation:highlight 1.4s ease-out; }
+  @keyframes highlight { 0%,30% { background:rgba(255,242,90,.65); } 100% { background:none; } }
+  .examples button { font-family:"Comic Sans MS","Chalkboard SE",cursive; }
+
   /* ===== Responsive: tablets and phones ===== */
   #seawrap { position:relative; overflow:hidden; flex:none; }
   #sea { display:block; width:100%; height:100%; }               /* CSS size must not follow the hi-dpi backing store */
@@ -704,7 +737,8 @@ PAGE = r"""<!doctype html>
     header h1 { font-size:24px; }
     #status { order:10; flex-basis:100%; font-size:11px; }
     header button { padding:4px 12px; font-size:14px; }
-    #log { padding:14px 12px 14px 66px; }
+    :root { --ln:34px; --ml:50px; }
+    #log { padding:var(--ln) 14px var(--ln) calc(var(--ml) + 14px); }
     #term { position:fixed; left:0; right:0; top:auto; bottom:0; width:auto; height:55dvh; z-index:20;
             border-left:none; border-top:6px solid #b5651d; }
     #seawrap { height:clamp(170px,27dvh,300px); }
@@ -714,8 +748,11 @@ PAGE = r"""<!doctype html>
     header h1 { font-size:20px; flex:1 1 auto; }
     #subj { max-width:60vw; font-size:13px; order:5; }
     header button { padding:3px 10px; font-size:13px; border-width:3px; box-shadow:2px 2px 0 var(--ink); }
-    #log { padding:10px 8px 10px 14px; background-image:none !important; }
-    .msg { font-size:16px; margin-bottom:14px; }
+    :root { --ln:30px; --ml:34px; }
+    #log { padding:var(--ln) 10px var(--ln) calc(var(--ml) + 10px); }
+    .msg .body { font-size:21px; } .msg .who { font-size:18px; }
+    .msg .body :is(h1,h2,h3,h4) { font-size:25px; }
+    .msg.you { padding-left:10px; }
     #composer { gap:8px; padding-top:8px; }
     #attach { height:46px; padding:0 10px; }
     button.primary { font-size:16px; padding:0 12px; min-height:46px; }
@@ -736,6 +773,15 @@ PAGE = r"""<!doctype html>
 </style>
 </head>
 <body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="crayon" x="-2%" y="-6%" width="104%" height="112%" color-interpolation-filters="sRGB">
+    <feTurbulence type="fractalNoise" baseFrequency="0.04" numOctaves="2" seed="4" result="wob"/>
+    <feDisplacementMap in="SourceGraphic" in2="wob" scale="2.4" xChannelSelector="R" yChannelSelector="G" result="bent"/>
+    <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" seed="9" result="grain"/>
+    <feColorMatrix in="grain" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 -3.2 2.55" result="waxy"/>
+    <feComposite in="bent" in2="waxy" operator="in"/>
+  </filter>
+</svg>
 <header>
   <h1 id="title">__NAME__'S BOAT!!</h1>
   <span id="subj"></span>
