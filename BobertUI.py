@@ -12,6 +12,8 @@ Maintainer's Guide:
   7. TreasureMapApp        : Pure Tkinter UI with Captain's Log + Ship's Terminal.
 """
 
+from __future__ import annotations
+
 import argparse
 import asyncio
 import io
@@ -22,6 +24,12 @@ import threading
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:                                    # Tk is only needed for the desktop GUI; the web app works without it
+    import tkinter as tk
+    from tkinter import filedialog, font as tkfont
+except ImportError:                     # pragma: no cover
+    tk = filedialog = tkfont = None
 
 import agents
 import ddgs

@@ -13,7 +13,9 @@ import argparse
 import asyncio
 import json
 import re
+import secrets
 import threading
+import time
 import webbrowser
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -119,7 +121,6 @@ TUTOR_BASE = (
     "matplotlib (leave the figure open, never call plt.show()); the chart then appears in the chat. Never claim "
     "you showed a graph unless you called one of those tools. Use Markdown, and LaTeX ($...$) for math. "
 )
-_subject: Dict[str, str] = {"key": "", "label": "", "detail": "", "level": ""}
 
 
 def build_instructions(key: str, detail: str, level: str) -> str:
@@ -137,22 +138,100 @@ def build_instructions(key: str, detail: str, level: str) -> str:
     return " ".join(parts)
 
 
-_subscribers: Set[asyncio.Queue] = set()
+# ----- per-device sessions: every browser gets its own chat, subject, uploads and event stream -----
 _main_loop: asyncio.AbstractEventLoop | None = None
-_busy = threading.Event()
+SESSION_COOKIE = "bobert_sid"
+_SID_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+MAX_SESSIONS = 25
+SESSION_IDLE_SECONDS = 6 * 3600
 
 
-def publish(event: Dict[str, Any]) -> None:
-    """Thread-safe broadcast to every connected page."""
-    loop = _main_loop
-    if loop is None:
-        return
+class Session:
+    def __init__(self, sid: str) -> None:
+        self.sid = sid
+        self.backend = BobertBackend(config=AGENT_CONFIG, tools=AGENT_TOOLS)
+        self.subject: Dict[str, str] = {"key": "", "label": "", "detail": "", "level": ""}
+        self.subscribers: Set[asyncio.Queue] = set()
+        self.last_seen = time.time()
 
-    def _push() -> None:
-        for q in list(_subscribers):
-            q.put_nowait(event)
+    @property
+    def busy(self) -> bool:
+        return _owner is self
 
-    loop.call_soon_threadsafe(_push)
+    def publish(self, event: Dict[str, Any]) -> None:
+        """Thread-safe push to this device's open pages only."""
+        loop = _main_loop
+        if loop is None:
+            return
+
+        def _push() -> None:
+            for q in list(self.subscribers):
+                q.put_nowait(event)
+
+        loop.call_soon_threadsafe(_push)
+
+    def close(self) -> None:
+        try:
+            self.backend._loop.call_soon_threadsafe(self.backend._loop.stop)
+        except Exception:
+            pass
+
+
+_sessions: Dict[str, Session] = {}
+_sessions_lock = threading.Lock()
+# The tools share one working folder and one Python interpreter on this computer, so only one
+# device runs Bobert's tools at a time. Tool output (terminal text, charts) goes to the owner only.
+_owner: Session | None = None
+_owner_lock = threading.Lock()
+
+
+def _get_session(sid: str) -> Session:
+    with _sessions_lock:
+        s = _sessions.get(sid)
+        if s is None:
+            now = time.time()
+            for old_id, old in list(_sessions.items()):          # drop long-idle devices
+                if old is not _owner and not old.subscribers and now - old.last_seen > SESSION_IDLE_SECONDS:
+                    _sessions.pop(old_id).close()
+            while len(_sessions) >= MAX_SESSIONS:
+                victims = [x for x in _sessions.values() if x is not _owner and not x.subscribers]
+                if not victims:
+                    raise HTTPException(503, "Too many devices are connected right now.")
+                v = min(victims, key=lambda x: x.last_seen)
+                _sessions.pop(v.sid).close()
+            s = _sessions[sid] = Session(sid)
+        s.last_seen = time.time()
+        return s
+
+
+def session_of(request: Request) -> Session:
+    sid = request.cookies.get(SESSION_COOKIE, "")
+    if not _SID_RE.match(sid):
+        raise HTTPException(401, "No session for this device. Please reload the page.")
+    return _get_session(sid)
+
+
+def claim(s: Session) -> None:
+    global _owner
+    with _owner_lock:
+        if _owner is s:
+            raise HTTPException(409, f"{s.backend.config['name']} is still working.")
+        if _owner is not None:
+            raise HTTPException(409, f"{s.backend.config['name']} is busy helping another device. Try again in a moment.")
+        _owner = s
+
+
+def release(s: Session) -> None:
+    global _owner
+    with _owner_lock:
+        if _owner is s:
+            _owner = None
+
+
+def _emit_to_owner(event: Dict[str, Any]) -> None:
+    s = _owner
+    if s is not None:
+        s.publish(event)
 
 
 def _graph_url(path: str) -> str:
@@ -161,8 +240,8 @@ def _graph_url(path: str) -> str:
     return "/api/image?path=" + quote(path, safe="")
 
 
-set_terminal_hook(lambda text, tag: publish({"type": "terminal", "text": text, "tag": tag}))
-set_graph_hook(lambda path: publish({"type": "graph", "path": path, "url": _graph_url(path)}))
+set_terminal_hook(lambda text, tag: _emit_to_owner({"type": "terminal", "text": text, "tag": tag}))
+set_graph_hook(lambda path: _emit_to_owner({"type": "graph", "path": path, "url": _graph_url(path)}))
 
 
 @asynccontextmanager
@@ -176,18 +255,24 @@ app.router.lifespan_context = _lifespan
 
 
 @app.get("/", response_class=HTMLResponse)
-async def index() -> str:
-    return PAGE.replace("__NAME__", backend.config["name"]).replace(
-        "__MODEL__", backend.config["model"]
-    )
+async def index(request: Request) -> HTMLResponse:
+    html = PAGE.replace("__NAME__", backend.config["name"]).replace("__MODEL__", backend.config["model"])
+    resp = HTMLResponse(html, headers={"Cache-Control": "no-store"})
+    sid = request.cookies.get(SESSION_COOKIE, "")
+    if not _SID_RE.match(sid):                      # first visit from this device
+        sid = secrets.token_urlsafe(24)
+        resp.set_cookie(SESSION_COOKIE, sid, max_age=365 * 24 * 3600, httponly=True, samesite="lax")
+    _get_session(sid)
+    return resp
 
 
 @app.get("/api/events")
 async def events(request: Request) -> StreamingResponse:
+    s = session_of(request)
     queue: asyncio.Queue = asyncio.Queue()
-    _subscribers.add(queue)
+    s.subscribers.add(queue)
     queue.put_nowait(
-        {"type": "hello", "cwd": str(get_current_cwd()), "busy": _busy.is_set(), "subject": dict(_subject)}
+        {"type": "hello", "cwd": str(get_current_cwd()), "busy": s.busy, "subject": dict(s.subject)}
     )
 
     async def gen():
@@ -202,7 +287,8 @@ async def events(request: Request) -> StreamingResponse:
                     continue
                 yield f"data: {json.dumps(event)}\n\n"
         finally:
-            _subscribers.discard(queue)
+            s.subscribers.discard(queue)
+            s.last_seen = time.time()
 
     return StreamingResponse(
         gen(),
@@ -221,13 +307,17 @@ TEXT_EXTS = {
 }
 
 
-def _safe_upload_path(name: str) -> Path:
+def _upload_dir(s: Session) -> Path:
+    return UPLOAD_DIR / s.sid[:16]                    # each device's files live in their own folder
+
+
+def _safe_upload_path(name: str, folder: Path) -> Path:
     base = re.sub(r"[^\w.\- ]", "_", Path(name).name).strip(" .") or "upload"
-    UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    target = UPLOAD_DIR / base
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / base
     stem, suffix, n = target.stem, target.suffix, 1
     while target.exists():
-        target = UPLOAD_DIR / f"{stem}_{n}{suffix}"
+        target = folder / f"{stem}_{n}{suffix}"
         n += 1
     return target
 
@@ -235,6 +325,7 @@ def _safe_upload_path(name: str) -> Path:
 @app.post("/api/upload")
 async def upload(request: Request, name: str) -> Dict[str, Any]:
     """Saves one raw-body upload (no multipart dependency). Called once per file."""
+    s = session_of(request)
     declared = int(request.headers.get("content-length") or 0)
     if declared > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "File is larger than 50 MB.")
@@ -245,7 +336,7 @@ async def upload(request: Request, name: str) -> Dict[str, Any]:
             raise HTTPException(413, "File is larger than 50 MB.")
     if not data:
         raise HTTPException(400, "Empty file.")
-    target = _safe_upload_path(name)
+    target = _safe_upload_path(name, _upload_dir(s))
     target.write_bytes(bytes(data))
     suffix = target.suffix.lower()
     is_image = suffix in IMAGE_EXTS
@@ -258,13 +349,13 @@ async def upload(request: Request, name: str) -> Dict[str, Any]:
     }
 
 
-def _describe_attachments(files: Any) -> str:
+def _describe_attachments(files: Any, folder: Path) -> str:
     """Turns uploaded-file records into prompt text Bobert can act on."""
     blocks = []
     for item in files if isinstance(files, list) else []:
         path = Path(str(item.get("path", ""))).resolve()
         try:
-            path.relative_to(UPLOAD_DIR.resolve())
+            path.relative_to(folder.resolve())
         except ValueError:
             continue
         if not path.is_file():
@@ -288,89 +379,105 @@ def _describe_attachments(files: Any) -> str:
 
 
 @app.post("/api/chat")
-async def chat(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def chat(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    s = session_of(request)
     message = str(payload.get("message", "")).strip()
-    attachments = _describe_attachments(payload.get("files"))
+    attachments = _describe_attachments(payload.get("files"), _upload_dir(s))
     if not message and not attachments:
         raise HTTPException(400, "Empty message.")
     if attachments:
         message = (message or "I attached file(s). Please look at them.") + "\n\n" + attachments
-    if _busy.is_set():
-        raise HTTPException(409, f"{backend.config['name']} is still working.")
-    _busy.set()
-    consume_pending_graphs()
-    publish({"type": "start"})
+    claim(s)
+    try:
+        consume_pending_graphs()
+        s.publish({"type": "start"})
+        cfg = s.backend.config
 
-    def done(final_text: str) -> None:
-        _busy.clear()
-        publish({"type": "done", "text": final_text, "cwd": str(get_current_cwd())})
+        def done(final_text: str) -> None:
+            release(s)
+            s.publish({"type": "done", "text": final_text, "cwd": str(get_current_cwd())})
 
-    def fail(err: str) -> None:
-        _busy.clear()
-        publish({"type": "error", "text": err, "endpoint": backend.config["base_url"]})
+        def fail(err: str) -> None:
+            release(s)
+            s.publish({"type": "error", "text": err, "endpoint": cfg["base_url"]})
 
-    backend.ask_streamed(
-        message,
-        on_chunk=lambda d: publish({"type": "chunk", "text": d}),
-        on_status=lambda s: publish({"type": "status", "text": s}),
-        on_complete=done,
-        on_error=fail,
-    )
+        s.backend.ask_streamed(
+            message,
+            on_chunk=lambda d: s.publish({"type": "chunk", "text": d}),
+            on_status=lambda t: s.publish({"type": "status", "text": t}),
+            on_complete=done,
+            on_error=fail,
+        )
+    except Exception:
+        release(s)
+        raise
     return {"ok": True}
 
 
 @app.get("/api/subject")
-async def get_subject() -> Dict[str, Any]:
-    return dict(_subject)
+async def get_subject(request: Request) -> Dict[str, Any]:
+    return dict(session_of(request).subject)
 
 
 @app.post("/api/subject")
-async def set_subject(payload: Dict[str, Any]) -> Dict[str, Any]:
-    """Start screen choice: swaps Bobert's instructions and starts a fresh conversation."""
+async def set_subject(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Start screen choice: swaps Bobert's instructions and starts a fresh conversation (this device only)."""
+    s = session_of(request)
     key = str(payload.get("key", "")).strip()
     if key not in SUBJECT_GUIDE:
         raise HTTPException(400, "Unknown subject.")
-    if _busy.is_set():
-        raise HTTPException(409, f"{backend.config['name']} is still working.")
+    if s.busy:
+        raise HTTPException(409, f"{s.backend.config['name']} is still working.")
     detail = str(payload.get("detail", "")).strip()[:200]
     level = str(payload.get("level", "")).strip()[:80]
     if key in ("foreign_language", "other") and not detail:
         raise HTTPException(400, "Please say which language or topic.")
-    _subject.update(key=key, label=SUBJECT_GUIDE[key]["label"], detail=detail, level=level)
-    backend.agent.instructions = build_instructions(key, detail, level)
-    backend.clear_history()
-    publish({"type": "subject", **_subject})
-    return dict(_subject)
+    s.subject.update(key=key, label=SUBJECT_GUIDE[key]["label"], detail=detail, level=level)
+    s.backend.agent.instructions = build_instructions(key, detail, level)
+    s.backend.clear_history()
+    s.publish({"type": "subject", **s.subject})
+    return dict(s.subject)
 
 
 @app.post("/api/clear")
-async def clear() -> Dict[str, Any]:
-    if _busy.is_set():
+async def clear(request: Request) -> Dict[str, Any]:
+    s = session_of(request)
+    if s.busy:
         raise HTTPException(409, "Busy.")
-    backend.clear_history()
+    s.backend.clear_history()
     return {"ok": True}
 
 
 @app.post("/api/run_python")
-async def run_python_endpoint(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def run_python_endpoint(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
     """Runs a code block from the chat and returns its output plus any charts it drew."""
+    s = session_of(request)
     code = str(payload.get("code", ""))
     if not code.strip():
         raise HTTPException(400, "Empty code.")
-    consume_pending_graphs()
-    result = await asyncio.to_thread(execute_python, code, 45)
-    graphs = [{"path": p, "url": _graph_url(p)} for p in consume_pending_graphs()]
-    publish({"type": "cwd", "cwd": str(get_current_cwd())})
+    claim(s)
+    try:
+        consume_pending_graphs()
+        result = await asyncio.to_thread(execute_python, code, 45)
+        graphs = [{"path": p, "url": _graph_url(p)} for p in consume_pending_graphs()]
+    finally:
+        release(s)
+    s.publish({"type": "cwd", "cwd": str(get_current_cwd())})
     return {"ok": True, "result": result, "graphs": graphs}
 
 
 @app.post("/api/terminal")
-async def terminal(payload: Dict[str, Any]) -> Dict[str, Any]:
+async def terminal(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    s = session_of(request)
     cmd = str(payload.get("cmd", "")).strip()
     if not cmd:
         raise HTTPException(400, "Empty command.")
-    result = await asyncio.to_thread(execute_shell, cmd, "", 60, "YOU")
-    publish({"type": "cwd", "cwd": str(get_current_cwd())})
+    claim(s)
+    try:
+        result = await asyncio.to_thread(execute_shell, cmd, "", 60, "YOU")
+    finally:
+        release(s)
+    s.publish({"type": "cwd", "cwd": str(get_current_cwd())})
     return {"ok": True, "result": result}
 
 
@@ -389,7 +496,7 @@ PAGE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>__NAME__</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.css">
 <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.9/dist/katex.min.js"></script>
@@ -574,6 +681,58 @@ PAGE = r"""<!doctype html>
   .srow { display:flex; gap:14px; justify-content:space-between; margin-top:6px; }
   #startclose { --bb:#fff; margin-top:22px; font-size:15px; display:none; }
   @media (max-width:640px) { #subjgrid { grid-template-columns:repeat(2,minmax(130px,1fr)); } }
+
+  /* ===== Responsive: tablets and phones ===== */
+  #seawrap { position:relative; overflow:hidden; flex:none; }
+  #sea { display:block; width:100%; height:100%; }               /* CSS size must not follow the hi-dpi backing store */
+  html, body { height:100vh; height:100dvh; overflow:hidden; overscroll-behavior:none; }
+  body { -webkit-text-size-adjust:100%; }
+  header, #composer, #start { padding-left:max(14px, env(safe-area-inset-left)); padding-right:max(14px, env(safe-area-inset-right)); }
+  #composer { padding-bottom:max(10px, env(safe-area-inset-bottom)); }
+  #log { -webkit-overflow-scrolling:touch; overscroll-behavior:contain; }
+  button, .tile { touch-action:manipulation; -webkit-tap-highlight-color:transparent; }
+  .msg img, .msg canvas, .msg video, .msg svg { max-width:100%; height:auto; }
+  .msg pre, .msg table { max-width:100%; overflow-x:auto; display:block; }
+  .msg .katex-display { overflow-x:auto; overflow-y:hidden; }
+  #input, #termin, #sform input { font-size:16px; }               /* stops iOS from zooming into inputs */
+  #start { padding-top:max(20px, env(safe-area-inset-top)); }
+
+  @media (hover:none) { .tile:hover { transform:none; } button:hover { filter:none; } }
+
+  @media (max-width:900px) {                                     /* tablets */
+    header { flex-wrap:wrap; gap:8px 10px; padding-top:8px; padding-bottom:8px; }
+    header h1 { font-size:24px; }
+    #status { order:10; flex-basis:100%; font-size:11px; }
+    header button { padding:4px 12px; font-size:14px; }
+    #log { padding:14px 12px 14px 66px; }
+    #term { position:fixed; left:0; right:0; top:auto; bottom:0; width:auto; height:55dvh; z-index:20;
+            border-left:none; border-top:6px solid #b5651d; }
+    #seawrap { height:clamp(170px,27dvh,300px); }
+  }
+  @media (max-width:640px) {                                     /* phones */
+    body { font-size:16px; }
+    header h1 { font-size:20px; flex:1 1 auto; }
+    #subj { max-width:60vw; font-size:13px; order:5; }
+    header button { padding:3px 10px; font-size:13px; border-width:3px; box-shadow:2px 2px 0 var(--ink); }
+    #log { padding:10px 8px 10px 14px; background-image:none !important; }
+    .msg { font-size:16px; margin-bottom:14px; }
+    #composer { gap:8px; padding-top:8px; }
+    #attach { height:46px; padding:0 10px; }
+    button.primary { font-size:16px; padding:0 12px; min-height:46px; }
+    #seawrap { height:clamp(190px,28dvh,250px); }
+    #composer .primary { padding:0 10px; }
+    #start h2 { font-size:26px; }
+    #sform { padding:16px 16px; }
+    #shead { font-size:24px; }
+    .tile { padding:10px 4px 8px; font-size:16px; } .tile .ic { font-size:36px; }
+    #subjgrid { gap:12px; width:100%; max-width:420px; }
+    .srow { flex-direction:column-reverse; } .srow button { width:100%; min-height:44px; }
+  }
+  @media (max-height:480px) and (orientation:landscape) {        /* phones sideways */
+    #seawrap { height:34dvh; }
+    #start { justify-content:flex-start; }
+    #term { height:70dvh; }
+  }
 </style>
 </head>
 <body>
@@ -925,9 +1084,10 @@ const Sea = (() => {
     hud();
   }
   function hud() {
+    ctx.save(); const hk = Math.max(0.6, Math.min(1, (W - 16) / 390)); ctx.scale(hk, hk);      // shrink HUD on narrow screens
     const sailing = active(), name = (sailing && dest ? dest : islands[islands.length - 1]).name;
     const txt = mode === "returning" ? "STORM!! going back!!" : sailing ? "sailing to " + name + "!!" : "parked at " + islands[islands.length - 1].name;
-    card(10, 10, 380, 60, "#fff3b0");
+    card(10, 10, 380, W < 500 ? 78 : 60, "#fff3b0");
     ctx.fillStyle = INK; ctx.font = "bold 15px " + FONT; ctx.textAlign = "left";
     ctx.fillText((voyage ? "Trip " + voyage + ": " : "") + txt, 22, 32);
     rect(22, 42, 300, 16, "#ffffff", INK, 3);
@@ -936,9 +1096,11 @@ const Sea = (() => {
     ctx.font = "bold 15px " + FONT; ctx.textAlign = "right"; ctx.fillText(Math.round(pc * 100) + "%", 378, 57); ctx.textAlign = "left";
     const p = phase, tod = p < 0.06 ? "sunrise" : p < 0.2 ? "morning" : p < 0.32 ? "noon" : p < 0.43 ? "afternoon" : p < 0.56 ? "sunset" : p < 0.9 ? "night" : "almost sunrise";
     const isNight = p >= 0.5;
-    card(10, 76, 190, 34, isNight ? "#c9cffb" : "#ffe9a8");
+    const dtxt = (isNight ? "🌙 " : "☀ ") + tod + " - Day " + (Math.floor(dayT) + 1);
     ctx.fillStyle = INK; ctx.font = "bold 14px " + FONT;
-    ctx.fillText((isNight ? "🌙 " : "☀ ") + tod + " - Day " + (Math.floor(dayT) + 1), 22, 98);
+    if (W < 500) ctx.fillText(dtxt, 22, 80);                                      // narrow: fold into the main card
+    else { card(10, 76, 190, 34, isNight ? "#c9cffb" : "#ffe9a8"); ctx.fillStyle = INK; ctx.fillText(dtxt, 22, 98); }
+    ctx.restore();
   }
 
   function update(dt) {
@@ -1187,6 +1349,7 @@ $("termtoggle").onclick = () => {
   const t = $("term"); t.classList.toggle("hidden");
   $("termtoggle").textContent = t.classList.contains("hidden") ? "Show Terminal" : "Hide Terminal";
 };
+if (window.innerWidth <= 900) $("termtoggle").onclick();      // terminal starts hidden on phones and tablets
 
 /* ---------- events ---------- */
 function connect() {
@@ -1386,7 +1549,7 @@ function applySubject(s) {
   const info = SUBJECTS.find(x => x.key === s.key) || SUBJECTS[SUBJECTS.length - 1];
   startEl.classList.add("hidden");
   const chip = $("subj"); chip.textContent = info.icon + " " + info.label + (s.detail ? ": " + s.detail : ""); chip.style.display = "inline-block";
-  input.placeholder = "type a " + info.label + " question here...";
+  input.placeholder = window.innerWidth < 640 ? "Ask a " + info.label + " question" : "type a " + info.label + " question here...";
   Sea.reset(); log.innerHTML = ""; cur = null; welcome(); input.focus();
 }
 log.addEventListener("click", e => { const b = e.target.closest("[data-ex]"); if (b) { input.value = b.dataset.ex; input.focus(); } });
