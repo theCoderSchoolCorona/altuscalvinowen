@@ -64,6 +64,23 @@ except ImportError:
 # 1. CONFIGURATION & THEME (Edit these dictionaries to customize behavior/look)
 # ==============================================================================
 import os
+
+
+def _load_dotenv() -> None:
+    env = Path(__file__).resolve().parent / ".env"
+    if not env.is_file():
+        return
+    for raw in env.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
+_API_KEY = (os.getenv("API_KEY") or "").strip()
+if _API_KEY.startswith("dummy"):      # leftover test placeholder, not a real key
+    _API_KEY = ""
 AGENT_CONFIG: Dict[str, Any] = {
     "name": "Bobert",
     "instructions": (
@@ -78,9 +95,11 @@ AGENT_CONFIG: Dict[str, Any] = {
         "automatically. Never claim you displayed a graph without calling one of those tools. "
         "Format explanations cleanly using Markdown and LaTeX math ($...$ or $$...$$) where helpful."
     ),
-    "model": "thinkingmachines/inkling-2-mini",
-    "base_url": "https://openrouter.ai/api/v1",
-    "api_key": os.getenv("API_KEY"),
+    # With an API_KEY (environment variable or a .env file next to this script) Bobert uses OpenRouter.
+    # Without one it falls back to the local llama.cpp server so it still works offline.
+    "model": "thinkingmachines/inkling-2-mini" if _API_KEY else os.getenv("LOCAL_MODEL", "mradermacher/Starlight-Flash-i1-GGUF:Q4_K_M"),
+    "base_url": "https://openrouter.ai/api/v1" if _API_KEY else os.getenv("LOCAL_BASE_URL", "http://127.0.0.1:9931/v1"),
+    "api_key": _API_KEY or "local",
     "keep_history": True,
 }
 
@@ -896,7 +915,7 @@ class RichMarkdownRenderer:
                     self.text.image_create("end", image=photo)
                 return
 
-        # Fast Unicode LaTeX representation (during streaming or if matplotlib is absent)
+    
         pretty = self._latex_to_unicode(expr)
         if is_block:
             self.text.insert("end", f"\n    {pretty}\n\n", ("md_math_unicode", "md_math_block"))
@@ -971,10 +990,6 @@ class RichMarkdownRenderer:
         return s
 
 
-# ==============================================================================
-# 6. TREASURE MAP GUI WITH PHOTO BACKGROUND, STREAMING & INTEGRATED TERMINAL
-# ==============================================================================
-
 class TreasureMapApp:
     """Procedural Treasure Map interface with Photo Background, Streaming & Terminal."""
 
@@ -1028,7 +1043,7 @@ class TreasureMapApp:
         )
         self.canvas.pack(fill="both", expand=True)
 
-        # --- Header Banner Frame ---
+     
         self.header_frame = tk.Frame(self.canvas, bg=self.theme["parchment"])
         title_label = tk.Label(
             self.header_frame,
@@ -1108,7 +1123,7 @@ class TreasureMapApp:
             )
             self.photo_btn.pack(side="right", padx=(6, 0))
 
-        # --- Captain's Log (Scrollable Rich Markdown & LaTeX Parchment) ---
+      
         self.log_frame = tk.Frame(
             self.canvas,
             bg=self.theme["parchment_dark"],
@@ -1156,7 +1171,7 @@ class TreasureMapApp:
             "error_tag", foreground=self.theme["crimson"], font=self.font_status
         )
 
-        # --- Ship's Terminal Panel ---
+        
         self.term_frame = tk.Frame(
             self.canvas,
             bg=self.theme["term_bar"],
@@ -1239,7 +1254,7 @@ class TreasureMapApp:
         self.term_entry.pack(side="left", fill="x", expand=True, ipady=2)
         self.term_entry.bind("<Return>", self._on_run_user_terminal_cmd)
 
-        # --- Bottom Helm / Agent Prompt Dock ---
+
         self.input_frame = tk.Frame(
             self.canvas,
             bg=self.theme["parchment_dark"],
@@ -1290,9 +1305,6 @@ class TreasureMapApp:
         self.canvas.bind("<Configure>", self._on_resize)
         self.prompt_input.focus_set()
 
-    # --------------------------------------------------------------------------
-    # Terminal Integration
-    # --------------------------------------------------------------------------
 
     def _connect_terminal_hook(self) -> None:
         def on_terminal_output(text: str, tag: str) -> None:
@@ -1340,9 +1352,6 @@ class TreasureMapApp:
         ).start()
         return "break"
 
-    # --------------------------------------------------------------------------
-    # Actual Photo Map Background & Compass Rose
-    # --------------------------------------------------------------------------
 
     def _on_pick_map_photo(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -1372,7 +1381,7 @@ class TreasureMapApp:
             self._map_photo_tk = photo
             self.canvas.create_image(0, 0, image=photo, anchor="nw", tags="map_art")
         else:
-            # Lightweight fallback if Pillow is not installed
+
             m = 12
             self.canvas.create_rectangle(
                 m, m, w - m, h - m,
@@ -1382,7 +1391,6 @@ class TreasureMapApp:
                 tags="map_art",
             )
 
-        # Keep canvas background photo behind embedded windows and compass
         self.canvas.tag_lower("map_art")
         self._draw_compass_rose()
 
@@ -1494,10 +1502,6 @@ class TreasureMapApp:
         self.compass_angle = (self.compass_angle + 15.0) % 360.0
         self._draw_compass_rose()
         self.root.after(50, self._animate_compass)
-
-    # --------------------------------------------------------------------------
-    # Streaming Chat Log & User Interaction
-    # --------------------------------------------------------------------------
 
     def _append_plain_log(self, speaker: str, speaker_tag: str, message: str, body_tag: str) -> None:
         self.log_text.configure(state="normal")
@@ -1631,11 +1635,6 @@ class TreasureMapApp:
             f"Endpoint: {self.backend.config['base_url']}\nDetails: {err_msg}",
             body_tag="error_tag",
         )
-
-
-# ==============================================================================
-# 7. CLI & GUI ENTRY POINTS
-# ==============================================================================
 
 def run_cli(backend: BobertBackend) -> None:
     """Runs Bobert with live streaming directly in the terminal (--cli)."""

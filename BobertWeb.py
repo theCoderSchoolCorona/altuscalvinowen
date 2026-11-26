@@ -129,7 +129,13 @@ def build_instructions(key: str, detail: str, level: str) -> str:
     if detail:
         parts.append(f"Specific focus from the student: {detail}.")
     if level:
-        parts.append(f"The student's grade or level: {level}. Match your vocabulary and depth to it.")
+        parts.append(
+            f"The student's grade or level is: {level}. This is strict. Every explanation, example, practice problem, "
+            f"suggested question and word you use must be appropriate for exactly that level: never use concepts, "
+            f"methods or vocabulary the level has not learned yet (for example no algebra for early grades), and do "
+            f"not make it easier than the level either. If asked something far above that level, explain it in a "
+            f"simplified way that fits the level. Never suggest practice problems above the level."
+        )
     parts.append(
         "Stay on this subject: every answer must be relevant to it. If a question is clearly about something else, "
         "say so in one friendly sentence, answer briefly only if it is easy, and remind the student they can press "
@@ -711,11 +717,18 @@ PAGE = r"""<!doctype html>
   .msg .body a { color:#7b2cbf; }
   .msg .body blockquote { background:none; border-left:6px solid #ffb703; margin:0 0 var(--ln); padding:0 0 0 16px; color:#555; }
   .msg .body :is(.codewrap, pre, table, .graph, img, .runout, .examples) { margin-top:var(--ln); margin-bottom:var(--ln); }
-  .msg .body .katex { font-size:1.05em; }
+  .msg .body .katex { font-size:1.05em; line-height:1.1; }
+  .msg .body .katex-display { margin:0; }
   /* grid snapping: JS pads every block so the next row always starts on a ruled line (no margin merging in flex) */
   .msg .body, .msg .graphs { display:flex; flex-direction:column; }
   .msg .body > *, .msg .graphs > * { flex:none; margin-top:0; }
   .msg .tools { margin:0; } .msg .tools:empty { display:none; }
+  /* the doodly pencil that writes the answer */
+  #pencil { position:absolute; left:0; top:0; width:40px; height:90px; pointer-events:none; z-index:6; opacity:0;
+            transform-origin:20px 80px; transform:rotate(32deg); transition:opacity .25s, left .09s linear, top .14s ease-out; }
+  #pencil svg { display:block; width:40px; height:90px; overflow:visible; transform-origin:20px 80px; }
+  #pencil.writing svg { animation:scribble .32s steps(1,end) infinite; }
+  @keyframes scribble { 0% { transform:rotate(-6deg) translate(0,0); } 50% { transform:rotate(5deg) translate(2px,-2px); } 100% { transform:rotate(-6deg) translate(0,0); } }
   .msg.flash { animation:highlight 1.4s ease-out; }
   @keyframes highlight { 0%,30% { background:rgba(255,242,90,.65); } 100% { background:none; } }
   .examples button { font-family:"Comic Sans MS","Chalkboard SE",cursive; }
@@ -799,6 +812,18 @@ PAGE = r"""<!doctype html>
 <main>
   <div id="chatcol">
     <div id="log"></div>
+    <div id="pencil" aria-hidden="true">
+      <svg viewBox="-20 -80 40 90" xmlns="http://www.w3.org/2000/svg" stroke="#2b2b2b" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M0 0 L-8 -17 Q0 -20 8 -17 Z" fill="#f6d9a0"/>
+        <path d="M0 0 L-2.8 -6.5 Q0 -7.5 2.9 -6.4 Z" fill="#555" stroke-width="2"/>
+        <path d="M-8.5 -17 L-10 -62 Q0 -65 9.5 -61.5 L8.2 -17.5 Q0 -15.5 -8.5 -17 Z" fill="#ffd23f"/>
+        <path d="M-4 -24 L-5 -57 M4 -23 L5 -56" stroke="#ff9f1c" stroke-width="2.4" fill="none"/>
+        <circle cx="-3.4" cy="-45" r="1.7" fill="#2b2b2b" stroke="none"/><circle cx="3.8" cy="-45.5" r="1.7" fill="#2b2b2b" stroke="none"/>
+        <path d="M-4 -38.5 Q0 -34 4.5 -39" fill="none" stroke-width="2"/>
+        <path d="M-10 -62 L-9.5 -70 Q0 -72.5 10 -69.5 L9.5 -61.5" fill="#cfd3d8"/>
+        <path d="M-9.5 -70 Q-11 -78 -3 -78.5 Q8 -80 9.5 -73 L10 -69.5" fill="#ff8ac8"/>
+      </svg>
+    </div>
     <div id="drop">Drop files to attach them</div>
     <div id="chips"></div>
     <form id="composer">
@@ -1199,11 +1224,33 @@ function imgUrl(src) {
   if (/^(https?:|data:|\/api\/)/i.test(src)) return src;
   return "/api/image?path=" + encodeURIComponent(src);
 }
+const mathCache = new Map();
 function math(expr, display) {
+  const key = (display ? "D" : "I") + expr;
+  if (mathCache.has(key)) return mathCache.get(key);                 // same formula every repaint: render once
   if (window.katex) {
-    try { return katex.renderToString(expr, {displayMode: display, throwOnError: false}); } catch (e) {}
+    try { const h = katex.renderToString(expr, {displayMode: display, throwOnError: false}); mathCache.set(key, h); return h; } catch (e) {}
   }
-  return "<code>" + esc(expr) + "</code>";
+  return "<code>" + esc(expr) + "</code>";                           // KaTeX not loaded yet: not cached
+}
+/* While the pencil writes, never show a half-typed formula: hold back text from an unclosed $ / $$ / \( / \[ */
+function safeCut(text, rev) {
+  const s = text.slice(0, rev);
+  let i = 0;
+  while (i < s.length) {
+    if (s.startsWith("```", i)) { const e = s.indexOf("```", i + 3); if (e < 0) return s; i = e + 3; continue; }
+    if (s.startsWith("$$", i)) { const e = s.indexOf("$$", i + 2); if (e < 0) return s.slice(0, i); i = e + 2; continue; }
+    if (s.startsWith("\\[", i)) { const e = s.indexOf("\\]", i + 2); if (e < 0) return s.slice(0, i); i = e + 2; continue; }
+    if (s.startsWith("\\(", i)) { const e = s.indexOf("\\)", i + 2); if (e < 0) return s.slice(0, i); i = e + 2; continue; }
+    if (s[i] === "$") {
+      const nl = s.indexOf("\n", i + 1), e = s.indexOf("$", i + 1);
+      if (e >= 0 && (nl < 0 || e < nl)) { i = e + 1; continue; }     // closed on this line
+      if (nl < 0) return s.slice(0, i);                               // line still being written: wait for the closing $
+      i = nl; continue;                                               // line ended with a lone $ (like a price): plain text
+    }
+    i++;
+  }
+  return s;
 }
 function inline(raw) {
   const keep = [];
@@ -1304,14 +1351,16 @@ function snapGroup(parent, ln, gap, extraAfter) {
     c.style.marginBottom = mb.toFixed(2) + "px";
   });
 }
+function snapMsg(msg, ln) {
+  ln = ln || lineH();
+  snapGroup(msg.querySelector(".body"), ln, ln);
+  snapGroup(msg.querySelector(".graphs"), ln, ln);
+  const g = msg.querySelector(".graphs");
+  snapGroup(msg, ln, 0, c => c.classList.contains("body") && g && g.children.length > 0);
+}
 function snapGrid() {
   const ln = lineH();
-  for (const msg of log.querySelectorAll(".msg")) {
-    snapGroup(msg.querySelector(".body"), ln, ln);
-    snapGroup(msg.querySelector(".graphs"), ln, ln);
-    const g = msg.querySelector(".graphs");
-    snapGroup(msg, ln, 0, c => c.classList.contains("body") && g && g.children.length > 0);
-  }
+  for (const msg of log.querySelectorAll(".msg")) snapMsg(msg, ln);
 }
 let snapQueued = false;
 function snapSoon() { if (snapQueued) return; snapQueued = true; requestAnimationFrame(() => { snapQueued = false; snapGrid(); }); }
@@ -1330,15 +1379,65 @@ function addMsg(kind, label) {
   return { el, body: el.querySelector(".body"), tools: el.querySelector(".tools"),
            graphs: el.querySelector(".graphs"), text: "", shown: new Set(), pending: [] };
 }
+/* ---------- the pencil writes the answer out, a little at a time ---------- */
+const pencil = $("pencil");
+const writers = new Set();
+let writeFrame = 0, writeLast = 0;
+function startWriting(m) {
+  if (m.writing) return;
+  m.writing = true; m.rev = 0; m.carry = 0; m.complete = false; writers.add(m);
+  if (!writeFrame) { writeLast = performance.now(); writeFrame = requestAnimationFrame(writeTick); }
+}
+function caretRect(body) {                                 // where the last written letter ends
+  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  let last = null, n; while ((n = walker.nextNode())) if (n.nodeValue.trim()) last = n;
+  if (!last) { const b = body.getBoundingClientRect(); return { right: b.left + 2, bottom: b.top + lineH() }; }
+  const rg = document.createRange(); const len = last.nodeValue.length;
+  rg.setStart(last, Math.max(0, len - 1)); rg.setEnd(last, len);
+  const rs = rg.getClientRects();
+  if (!rs.length) { const b = last.parentElement.getBoundingClientRect(); return { right: b.right, bottom: b.bottom }; }
+  const r = rs[rs.length - 1]; return { right: r.right, bottom: r.bottom };
+}
+function placePencil(m) {
+  const r = caretRect(m.body), lr = log.getBoundingClientRect(), cr = $("chatcol").getBoundingClientRect();
+  const tipX = r.right - cr.left + 1, tipY = r.bottom - cr.top - 9;
+  pencil.style.left = (tipX - 20) + "px"; pencil.style.top = (tipY - 80) + "px";
+  pencil.style.opacity = (r.bottom > lr.top + 6 && r.bottom < lr.bottom + 4) ? "1" : "0";
+}
+function finishWriting(m) {
+  writers.delete(m); m.writing = false;
+  m.el.classList.remove("streaming"); paint(m);
+  autoRunPlots(m);
+}
+function writeTick(ts) {
+  writeFrame = 0;
+  const dt = Math.min(0.1, (ts - writeLast) / 1000); writeLast = ts;
+  let tracked = null;
+  for (const m of [...writers]) {
+    if (!m.el.isConnected) { writers.delete(m); continue; }
+    const backlog = m.text.length - m.rev;
+    if (backlog > 0) {
+      m.carry += Math.min(260, 35 + backlog * 0.35) * dt;           // steady handwriting pace, hurries when far behind
+      const step = Math.floor(m.carry);
+      if (step > 0) { m.carry -= step; m.rev = Math.min(m.text.length, m.rev + step); paint(m); }
+    } else if (m.complete) { finishWriting(m); continue; }
+    tracked = m;
+  }
+  if (tracked) { pencil.classList.add("writing"); placePencil(tracked); }
+  else { pencil.classList.remove("writing"); pencil.style.opacity = "0"; }
+  if (writers.size) writeFrame = requestAnimationFrame(writeTick);
+}
+
 function paint(m) {
-  m.body.innerHTML = markdown(m.text);
+  m.body.innerHTML = markdown(m.writing ? safeCut(m.text, m.rev) : m.text);
   m.graphs.innerHTML = "";
-  for (const g of m.pending) {
+  for (const g of (m.writing ? [] : m.pending)) {
     if (m.text.includes(g.path)) continue;
     const d = document.createElement("div"); d.className = "graph";
     d.innerHTML = `<img src="${esc(g.url)}" alt="graph">`;
     m.graphs.appendChild(d);
   }
+  snapMsg(m.el);                  // re-pad to the ruled lines in the same frame, so nothing jumps up and down
   scrollDown();
 }
 let paintQueued = false;
@@ -1453,7 +1552,7 @@ function connect() {
                     setBusy(true);
                     $("status").textContent = `${NAME} is sailing the boat!!`; break;
       case "chunk": if (!cur) cur = addMsg("bot", NAME.toUpperCase());
-                    cur.text += d.text; Sea.chunk(d.text.length); schedulePaint(); break;
+                    cur.text += d.text; Sea.chunk(d.text.length); startWriting(cur); break;
       case "status": $("status").textContent = d.text; Sea.bump();
                      if (cur) cur.tools.textContent = d.text; break;
       case "graph": if (!cur) cur = addMsg("bot", NAME.toUpperCase());
@@ -1464,12 +1563,15 @@ function connect() {
         if (!cur) cur = addMsg("bot", NAME.toUpperCase());
         if (d.text && d.text.trim()) cur.text = d.text;
         Sea.arrive();
-        cur.tools.textContent = ""; cur.el.classList.remove("streaming"); paint(cur);
-        { const finished = cur; cur = null; setBusy(false); setCwd(d.cwd); autoRunPlots(finished); }
+        cur.tools.textContent = "";
+        if (cur.text.trim()) { startWriting(cur); cur.complete = true; }          // the pencil finishes writing first
+        else { cur.el.classList.remove("streaming"); paint(cur); autoRunPlots(cur); }
+        { cur = null; setBusy(false); setCwd(d.cwd); }
         break;
       case "error":
         Sea.storm();
         if (cur && !cur.text) cur.el.remove();
+        else if (cur && cur.writing) cur.complete = true;                          // let the pencil finish what it has
         cur = null;
         { const m = addMsg("err", "OH NO!! (Error)");
           m.body.textContent = `Endpoint: ${d.endpoint}\nDetails: ${d.text}`; }
@@ -1563,23 +1665,41 @@ input.addEventListener("input", () => { input.style.height = "auto"; input.style
 /* ---------- subjects / start screen ---------- */
 const SUBJECTS = [
   { key: "math", label: "Math", icon: "➕", color: "#ff8a8a", ask: "What kind of math? (optional)", ph: "fractions, algebra, geometry...", req: false,
-    ex: ["Solve 2x + 5 = 17 step by step", "Graph y = x^2 for x from -3 to 3", "What is a prime number?"] },
+    exY: ["How do I add 14 + 9?", "What is half of 20?", "Can you help me learn my times tables?"],
+    ex: ["How do I add and subtract fractions?", "What is a prime number?", "Solve 3x + 4 = 19 step by step"],
+    exH: ["Solve 2x^2 - 5x - 3 = 0 step by step", "Graph y = x^2 for x from -3 to 3", "What is the derivative of x^3?"] },
   { key: "language_arts", label: "Language Arts", icon: "📚", color: "#b9e8ff", ask: "What are you working on? (optional)", ph: "an essay, grammar, a book...", req: false,
-    ex: ["What is the difference between there, their and they're?", "How do I write a strong first sentence?", "What is a metaphor? Give examples"] },
+    exY: ["What is a noun?", "How do I sound out a long word?", "Help me write a sentence about my pet"],
+    ex: ["What is the difference between there, their and they're?", "How do I write a strong first sentence?", "What is a metaphor? Give examples"],
+    exH: ["How do I write a strong thesis statement?", "What is an unreliable narrator?", "Help me analyze the tone of a poem"] },
   { key: "science", label: "Science", icon: "🔬", color: "#a8f0a8", ask: "Which science? (optional)", ph: "biology, chemistry, space...", req: false,
-    ex: ["How does photosynthesis work?", "Why do we have seasons?", "Graph the planets by distance from the sun"] },
+    exY: ["Why is the sky blue?", "What do plants need to grow?", "What are the planets in our solar system?"],
+    ex: ["How does photosynthesis work?", "Why do we have seasons?", "Graph the planets by distance from the sun"],
+    exH: ["How does natural selection work?", "Explain Newton's three laws with examples", "How do I balance a chemical equation?"] },
   { key: "history", label: "History", icon: "🏛️", color: "#ffd88a", ask: "Which time or place? (optional)", ph: "ancient Egypt, the Civil War...", req: false,
-    ex: ["What caused World War 1?", "Who were the ancient Greeks?", "Give me a timeline of the American Revolution"] },
+    exY: ["Who was George Washington?", "What did people in ancient Egypt do?", "Why do we celebrate Thanksgiving?"],
+    ex: ["What caused World War 1?", "Who were the ancient Greeks?", "Give me a timeline of the American Revolution"],
+    exH: ["What were the main causes of the French Revolution?", "How did the Cold War shape the modern world?", "Compare the causes of World War 1 and World War 2"] },
   { key: "foreign_language", label: "Foreign Language", icon: "🌎", color: "#d9c2ff", ask: "Which language?", ph: "Spanish, French, Japanese...", req: true,
-    ex: ["How do I say \"good morning\" in {d}?", "Teach me 10 easy {d} words", "Quiz me on {d} greetings"] },
+    exY: ["How do I say hello in {d}?", "Teach me to count to 10 in {d}", "What are the colors in {d}?"],
+    ex: ["How do I say \"good morning\" in {d}?", "Teach me 10 easy {d} words", "Quiz me on {d} greetings"],
+    exH: ["How do I conjugate common verbs in {d}?", "Help me write a short paragraph in {d}", "What are common mistakes English speakers make in {d}?"] },
   { key: "coding", label: "Coding", icon: "💻", color: "#c4d3ff", ask: "Which language? (optional)", ph: "Python, JavaScript...", req: false,
-    ex: ["What is a loop? Show me one", "Write a tiny game and run it", "Why do I get a NameError?"] },
+    exY: ["What is a computer program?", "How do I make a character move in a game?", "What does a loop do? Show me a tiny one"],
+    ex: ["What is a loop? Show me one", "Write a tiny game and run it", "Why do I get a NameError?"],
+    exH: ["Explain recursion with an example", "What is the difference between a list and a dictionary?", "How do I read and process a CSV file?"] },
   { key: "geography", label: "Geography", icon: "🗺️", color: "#a8f0e0", ask: "Which place? (optional)", ph: "Africa, rivers, capitals...", req: false,
-    ex: ["What are the 7 continents?", "Graph the 5 biggest countries by population", "Why is the Sahara a desert?"] },
+    exY: ["What are the 7 continents?", "Where do penguins live?", "What is the biggest ocean?"],
+    ex: ["What are the 7 continents?", "Graph the 5 biggest countries by population", "Why is the Sahara a desert?"],
+    exH: ["How does climate differ across the major biomes?", "Why are some countries richer than others?", "How do plate tectonics shape continents?"] },
   { key: "art_music", label: "Art & Music", icon: "🎨", color: "#ffb5e0", ask: "Art or music? (optional)", ph: "drawing, guitar, colors...", req: false,
-    ex: ["How do primary and secondary colors work?", "What is a musical scale?", "Teach me to draw a simple face"] },
+    exY: ["What colors make green?", "How do I clap a steady beat?", "Teach me to draw a simple cat"],
+    ex: ["How do primary and secondary colors work?", "What is a musical scale?", "Teach me to draw a simple face"],
+    exH: ["What is the rule of thirds in composition?", "How do chords work in a major key?", "What defines Impressionism?"] },
   { key: "other", label: "Other", icon: "✏️", color: "#fff27a", ask: "What do you need help with?", ph: "cooking, space, chess, anything...", req: true,
-    ex: ["Teach me the basics of {d}", "Explain {d} like I'm new", "Give me a quick quiz on {d}"] },
+    exY: ["Tell me something fun about {d}", "Explain {d} in a simple way", "Ask me an easy question about {d}"],
+    ex: ["Teach me the basics of {d}", "Explain {d} like I'm new", "Give me a quick quiz on {d}"],
+    exH: ["Give me a deeper explanation of {d}", "What are common misconceptions about {d}?", "Quiz me on {d} with harder questions"] },
 ];
 let subject = null;
 const startEl = $("start"), grid = $("subjgrid"), sform = $("sform");
@@ -1616,14 +1736,30 @@ sform.addEventListener("submit", async e => {
   } catch (err) { $("serr").textContent = "Oh no: " + err.message; }
   finally { $("sgo").disabled = false; }
 });
+/* Turns "2nd grade", "grade 7", "high school", "college", "beginner"... into a band: young / mid / high / "" (unknown) */
+function levelBand(level) {
+  const t = (level || "").toLowerCase().trim(); if (!t) return "";
+  if (/pre-?k|kinder|elementary|primary|beginner|\bkids?\b/.test(t)) return "young";
+  if (/middle|junior high|intermediate/.test(t)) return "mid";
+  if (/high ?school|freshman|sophomore|junior\b|senior\b|college|universit|undergrad|\bgrad(uate)?\b|adult|advanced|\bap\b|honors/.test(t)) return "high";
+  if (/\bk\b/.test(t)) return "young";
+  const n = parseInt((t.match(/\d{1,2}/) || [])[0], 10);
+  if (n >= 1 && n <= 5) return "young";
+  if (n >= 6 && n <= 8) return "mid";
+  if (n >= 9 && n <= 12) return "high";
+  return "";
+}
 function welcome() {
   const info = SUBJECTS.find(x => x.key === (subject && subject.key)) || SUBJECTS[SUBJECTS.length - 1];
+  const band = levelBand(subject && subject.level);
+  const list = band === "young" ? info.exY : band === "high" ? info.exH : info.ex;
   const d = (subject && subject.detail) || (info.key === "foreign_language" ? "another language" : "a new topic");
   const m = addMsg("bot", NAME.toUpperCase());
   m.body.innerHTML = `<p>AHOY!! Today we sail the <b>${esc(info.label)}</b> seas!!</p>` +
     (subject && subject.detail ? `<p>Focus: <b>${esc(subject.detail)}</b></p>` : "") +
+    (subject && subject.level ? `<p>Level: <b>${esc(subject.level)}</b></p>` : "") +
     `<p>Ask me anything about ${esc(info.label.toLowerCase())}. Try one:</p><div class="examples">` +
-    info.ex.map(t => { const x = t.replace(/\{d\}/g, d); return `<button type="button" data-ex="${esc(x)}">${esc(x)}</button>`; }).join("") + "</div>";
+    list.map(t => { const x = t.replace(/\{d\}/g, d); return `<button type="button" data-ex="${esc(x)}">${esc(x)}</button>`; }).join("") + "</div>";
   m.el.classList.remove("streaming");
 }
 function applySubject(s) {
