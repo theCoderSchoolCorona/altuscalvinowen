@@ -33,8 +33,9 @@ except ImportError:                     # pragma: no cover
 
 import agents
 import ddgs
-from agents import Agent, MultiProvider, RunConfig, Runner, function_tool
+from agents import Agent, ModelSettings, MultiProvider, RunConfig, Runner, function_tool
 from openai import AsyncOpenAI
+from openai.types.shared import Reasoning
 
 from extratools import (
     EXTRA_TOOLS,
@@ -85,11 +86,9 @@ AGENT_CONFIG: Dict[str, Any] = {
     "name": "Bobert",
     "instructions": (
         "You are Bobert, an expert programming and debugging assistant that can do anything. "
-        "You have full terminal and file system tools (run_command, run_python, read_file, "
-        "write_file, edit_file, insert_text, list_dir, find_files, search_code, show_graph, "
-        "and web_search). Use run_command proactively to run tests, execute scripts, and "
-        "verify your code works. Use read_file before edit_file and copy old_text exactly, "
-        "without the line-number prefix. "
+        "You have these tools: run_command, run_python, show_graph and web_search. You cannot read "
+        "or write files with dedicated tools. Use run_python and run_command to run code and "
+        "verify it works. "
         "To show a graph, call show_graph (simple data) or run_python with matplotlib "
         "(leave the figure open, no plt.show()); the chart then appears in the chat "
         "automatically. Never claim you displayed a graph without calling one of those tools. "
@@ -101,7 +100,16 @@ AGENT_CONFIG: Dict[str, Any] = {
     "base_url": "https://openrouter.ai/api/v1" if _API_KEY else os.getenv("LOCAL_BASE_URL", "http://127.0.0.1:9931/v1"),
     "api_key": _API_KEY or "local",
     "keep_history": True,
+    # How hard the model thinks (chat-completions reasoning_effort). none|low|medium|high|max
+    "effort": "medium",
 }
+
+EFFORT_LEVELS = ("none", "low", "medium", "high", "max")
+
+
+def _effort_settings(effort: str) -> ModelSettings:
+    level = effort if effort in EFFORT_LEVELS else "medium"
+    return ModelSettings(reasoning=Reasoning(effort=level))
 
 MAP_THEME: Dict[str, str] = {
     "background_photo": "",        # Optional path to a custom .png/.jpg treasure map photo
@@ -162,6 +170,8 @@ class BobertBackend:
         self.config = config
         self.tools = tools
         self.history: List[Dict[str, Any]] = []
+        self._future: Any = None       # the running answer (concurrent.futures.Future)
+        self._stream: Any = None       # the SDK's streaming result, so it can be cancelled
 
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(
@@ -177,11 +187,17 @@ class BobertBackend:
         )
         agents.set_default_openai_client(self.client)
 
+        effort = str(self.config.get("effort", "medium"))
+        if effort not in EFFORT_LEVELS:
+            effort = "medium"
+        self.config["effort"] = effort
+
         self.agent = Agent(
             name=self.config["name"],
             instructions=self.config["instructions"],
             model=self.config["model"],
             tools=self.tools,
+            model_settings=_effort_settings(effort),
         )
 
         self.run_config = RunConfig(
@@ -196,6 +212,15 @@ class BobertBackend:
         asyncio.set_event_loop(self._loop)
         self._loop.run_forever()
 
+    def set_effort(self, effort: str) -> str:
+        """Updates reasoning effort for the next answer. Returns the normalized level."""
+        level = str(effort or "").strip().lower()
+        if level not in EFFORT_LEVELS:
+            raise ValueError(f"Unknown effort level: {effort}")
+        self.config["effort"] = level
+        self.agent.model_settings = _effort_settings(level)
+        return level
+
     def clear_history(self) -> None:
         self.history.clear()
 
@@ -206,10 +231,27 @@ class BobertBackend:
         on_status: Callable[[str], None],
         on_complete: Callable[[str], None],
         on_error: Callable[[str], None],
+        on_cancel: Optional[Callable[[], None]] = None,
     ) -> None:
         """Streams Bobert's response token-by-token, falling back cleanly if needed."""
 
         async def _execute() -> None:
+            try:
+                await _execute_core()
+            except asyncio.CancelledError:
+                stream = self._stream
+                if stream is not None:
+                    try:
+                        stream.cancel()                  # stop the model run itself
+                    except Exception:
+                        pass
+                if on_cancel:
+                    on_cancel()
+                raise
+            finally:
+                self._stream = None
+
+        async def _execute_core() -> None:
             if self.config.get("keep_history", True) and self.history:
                 payload: Any = self.history + [
                     {"type": "message", "role": "user", "content": user_message}
@@ -226,6 +268,7 @@ class BobertBackend:
                     payload,
                     run_config=self.run_config,
                 )
+                self._stream = stream_result
 
                 async for event in stream_result.stream_events():
                     etype = getattr(event, "type", "")
@@ -292,7 +335,15 @@ class BobertBackend:
 
                 on_error(str(stream_exc))
 
-        asyncio.run_coroutine_threadsafe(_execute(), self._loop)
+        self._future = asyncio.run_coroutine_threadsafe(_execute(), self._loop)
+
+    def cancel(self) -> bool:
+        """Stops the answer that is currently being generated. Returns True if there was one to stop."""
+        fut = self._future
+        if fut is None or fut.done():
+            return False
+        fut.cancel()
+        return True
 
 
 # ==============================================================================

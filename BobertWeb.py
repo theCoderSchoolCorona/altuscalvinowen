@@ -25,7 +25,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 
-from BobertUI import AGENT_CONFIG, AGENT_TOOLS, BobertBackend
+from BobertUI import AGENT_CONFIG, AGENT_TOOLS, EFFORT_LEVELS, BobertBackend
 from extratools import (
     IMAGE_EXTS,
     consume_pending_graphs,
@@ -89,8 +89,8 @@ SUBJECT_GUIDE: Dict[str, Dict[str, str]] = {
         "label": "Coding",
         "guide": (
             "The student wants help with CODING. Explain concepts simply, then show small working examples. Use "
-            "run_python and run_command to actually run code and confirm it works, and read_file/edit_file to fix "
-            "files. Explain error messages in plain words."
+            "run_python and run_command to actually run code and confirm it works. Explain error messages in "
+            "plain words."
         ),
     },
     "geography": {
@@ -116,8 +116,8 @@ SUBJECT_GUIDE: Dict[str, Dict[str, str]] = {
 }
 TUTOR_BASE = (
     "You are Bobert, a friendly, encouraging tutor who sails a pirate boat to bring answers. "
-    "You have tools: show_graph, run_python, run_command, read_file, write_file, edit_file, insert_text, list_dir, "
-    "find_files, search_code and web_search. To show a graph, call show_graph (simple data) or run_python with "
+    "You have tools: show_graph, run_python, run_command and web_search. You do not have file reading or writing "
+    "tools. To show a graph, call show_graph (simple data) or run_python with "
     "matplotlib (leave the figure open, never call plt.show()); the chart then appears in the chat. Never claim "
     "you showed a graph unless you called one of those tools. Use Markdown, and LaTeX ($...$) for math. "
 )
@@ -155,8 +155,9 @@ SESSION_IDLE_SECONDS = 6 * 3600
 class Session:
     def __init__(self, sid: str) -> None:
         self.sid = sid
-        self.backend = BobertBackend(config=AGENT_CONFIG, tools=AGENT_TOOLS)
+        self.backend = BobertBackend(config=dict(AGENT_CONFIG), tools=AGENT_TOOLS)
         self.subject: Dict[str, str] = {"key": "", "label": "", "detail": "", "level": ""}
+        self.effort = str(self.backend.config.get("effort", "medium"))
         self.subscribers: Set[asyncio.Queue] = set()
         self.last_seen = time.time()
 
@@ -278,7 +279,8 @@ async def events(request: Request) -> StreamingResponse:
     queue: asyncio.Queue = asyncio.Queue()
     s.subscribers.add(queue)
     queue.put_nowait(
-        {"type": "hello", "cwd": str(get_current_cwd()), "busy": s.busy, "subject": dict(s.subject)}
+        {"type": "hello", "cwd": str(get_current_cwd()), "busy": s.busy,
+         "subject": dict(s.subject), "effort": s.effort}
     )
 
     async def gen():
@@ -374,7 +376,7 @@ def _describe_attachments(files: Any, folder: Path) -> str:
             clipped = text[:MAX_INLINE_CHARS]
             note = "" if len(text) <= MAX_INLINE_CHARS else (
                 f"\n[Truncated at {MAX_INLINE_CHARS:,} of {len(text):,} characters. "
-                "Use read_file for the rest.]"
+                "Use run_python to read the rest.]"
             )
             blocks.append(f"{head}\n```{suffix.lstrip('.')}\n{clipped}\n```{note}")
         elif suffix in IMAGE_EXTS:
@@ -407,17 +409,35 @@ async def chat(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
             release(s)
             s.publish({"type": "error", "text": err, "endpoint": cfg["base_url"]})
 
+        def cancelled() -> None:
+            release(s)
+            s.publish({"type": "cancelled"})
+
         s.backend.ask_streamed(
             message,
             on_chunk=lambda d: s.publish({"type": "chunk", "text": d}),
             on_status=lambda t: s.publish({"type": "status", "text": t}),
             on_complete=done,
             on_error=fail,
+            on_cancel=cancelled,
         )
     except Exception:
         release(s)
         raise
     return {"ok": True}
+
+
+@app.post("/api/cancel")
+async def cancel(request: Request) -> Dict[str, Any]:
+    """Stops this device's answer while it is being generated."""
+    s = session_of(request)
+    if not s.busy:
+        return {"ok": True, "cancelled": False}
+    stopped = s.backend.cancel()
+    if not stopped:                      # nothing generating (for example a code run): just free the slot
+        release(s)
+        s.publish({"type": "cancelled"})
+    return {"ok": True, "cancelled": True}
 
 
 @app.get("/api/subject")
@@ -443,6 +463,27 @@ async def set_subject(request: Request, payload: Dict[str, Any]) -> Dict[str, An
     s.backend.clear_history()
     s.publish({"type": "subject", **s.subject})
     return dict(s.subject)
+
+
+@app.get("/api/effort")
+async def get_effort(request: Request) -> Dict[str, Any]:
+    s = session_of(request)
+    return {"effort": s.effort, "levels": list(EFFORT_LEVELS)}
+
+
+@app.post("/api/effort")
+async def set_effort(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """How hard Bobert thinks on this device. Does not clear the chat."""
+    s = session_of(request)
+    if s.busy:
+        raise HTTPException(409, f"{s.backend.config['name']} is still working.")
+    try:
+        level = s.backend.set_effort(str(payload.get("effort", "")))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    s.effort = level
+    s.publish({"type": "effort", "effort": level})
+    return {"effort": level, "levels": list(EFFORT_LEVELS)}
 
 
 @app.post("/api/clear")
@@ -581,6 +622,13 @@ PAGE = r"""<!doctype html>
   .warn { color:var(--crimson); font:bold 12px "Courier New",monospace; margin:4px 0; }
   .tools { font:12px "Courier New",monospace; color:var(--muted); margin:2px 0; }
   .err .body { color:var(--crimson); white-space:pre-wrap; }
+  .retrybar { display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
+  .retrybar button { font:bold 15px "Comic Sans MS","Chalkboard SE",cursive; padding:7px 12px; border:3px solid var(--ink);
+                     border-radius:14px 6px 16px 8px / 8px 16px 6px 14px; background:#fff27a; color:var(--ink); cursor:pointer;
+                     box-shadow:3px 3px 0 var(--ink); }
+  .retrybar button:hover { transform:rotate(-2deg) scale(1.04); }
+  .retrybar button.alt { background:#b9e8ff; }
+  .retrybar button.long { background:#a8f0a8; }
   #composer { background:var(--parch2); border-top:2px solid var(--gold); padding:10px 22px;
               display:flex; gap:10px; align-items:flex-end; }
   #input { flex:1; resize:none; max-height:180px; min-height:44px; padding:9px 12px; font:15px Georgia,serif;
@@ -662,21 +710,63 @@ PAGE = r"""<!doctype html>
   #termout { color:#f6f6ee; } #termout .term_cmd { color:var(--yellow); } #termout .term_err { color:#ff9c9c; } #termout .term_muted { color:#a6c9b4; }
   #termin { background:#1e382c; color:#f6f6ee; border-top:3px solid #b5651d; }
 
-  #changesub { --bb:var(--orange); }
-  #subj { display:none; background:#fff; border:3px solid var(--ink); border-radius:22px; padding:3px 14px; font-weight:bold;
-          font-size:15px; transform:rotate(1.2deg); max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #changesub { --bb:var(--orange); } #effortbtn { --bb:var(--blue); }
+  #subj, #effchip { display:none; background:#fff; border:3px solid var(--ink); border-radius:22px; padding:3px 14px; font-weight:bold;
+          font-size:15px; max-width:300px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #subj { transform:rotate(1.2deg); } #effchip { transform:rotate(-1deg); }
+  #effort { position:fixed; inset:0; z-index:100; display:flex; flex-direction:column; align-items:center; justify-content:center;
+            background:rgba(255,253,242,.94); gap:10px; padding:24px; }
+  #effort.hidden { display:none; }
+  #effort h2 { font-size:clamp(26px,4.5vw,44px); margin:0; text-align:center; transform:rotate(-1.2deg); color:var(--ink); }
+  #effort .sub { font-size:clamp(15px,2vw,20px); margin:0 0 12px; text-align:center; }
+  #efforttabs { display:flex; flex-wrap:wrap; gap:0; border:5px solid var(--ink); border-radius:22px; overflow:hidden;
+                box-shadow:6px 6px 0 var(--ink); background:#fff; max-width:min(720px,96vw); }
+  #efforttabs button { --bb:#fff; border:none; border-right:4px solid var(--ink); border-radius:0; box-shadow:none;
+                       margin:0; padding:14px 18px; font-size:17px; min-width:88px; flex:1 1 auto; }
+  #efforttabs button:last-child { border-right:none; }
+  #efforttabs button:hover { transform:none; filter:brightness(.97); }
+  #efforttabs button.on { --bb:var(--yellow); font-weight:bold; text-decoration:underline wavy #ff4d4d 2px; }
+  #effortnote { min-height:28px; font-size:16px; text-align:center; font-weight:bold; color:#555; }
+  #effortclose { --bb:#fff; margin-top:8px; font-size:15px; }
   .examples { display:flex; flex-wrap:wrap; gap:10px; margin-top:8px; }
   .examples button { --bb:#fff2a8; font-size:14px; padding:5px 13px; box-shadow:3px 3px 0 var(--ink); border-width:3px; text-align:left; }
 
   #start { position:fixed; inset:0; z-index:100; display:flex; flex-direction:column; align-items:center; justify-content:center;
-           gap:6px; padding:20px; overflow:auto; background:#9fdcff;
+           gap:6px; padding:20px 20px 64px; overflow:auto; background:#9fdcff;
            background-image:repeating-linear-gradient(135deg, rgba(255,255,255,.4) 0 14px, transparent 14px 36px); }
   #start.hidden { display:none; }
+  #start > :not(.doodles) { position:relative; z-index:1; }
+  .doodles { position:absolute; inset:0; pointer-events:none; overflow:hidden; z-index:0; }
+  .doodles span { position:absolute; line-height:1; }
+  .doodles .sun, .doodles .cloud, .doodles .anchor, .doodles .boat { filter:drop-shadow(3px 3px 0 #fff); }
+  .doodles .sun { top:18px; left:28px; font-size:64px; animation:floaty 4.6s ease-in-out infinite; }
+  .doodles .cloud { top:28px; right:42px; font-size:56px; animation:floaty 5.4s ease-in-out infinite reverse; }
+  .doodles .star { color:#ffe14d; font-size:26px;
+                   text-shadow:2px 0 0 var(--ink), -2px 0 0 var(--ink), 0 2px 0 var(--ink), 0 -2px 0 var(--ink), 3px 3px 0 #fff; }
+  .doodles .star.a { top:19%; left:6%; animation:twinkle 2.8s ease-in-out infinite; }
+  .doodles .star.b { top:15%; right:8%; font-size:20px; animation:twinkle 3.3s ease-in-out infinite .5s; }
+  .doodles .anchor { bottom:52px; left:36px; font-size:44px; transform:rotate(-14deg); }
+  .doodles .boat { bottom:46px; right:46px; font-size:50px; animation:floaty 3.8s ease-in-out infinite; }
+  .doodles .waves { position:absolute; left:0; right:0; bottom:0; width:100%; height:52px; }
+  @keyframes floaty { 0%,100% { transform:translateY(0) rotate(-6deg); } 50% { transform:translateY(-8px) rotate(5deg); } }
+  @keyframes twinkle { 0%,100% { transform:scale(1) rotate(-10deg); } 50% { transform:scale(1.18) rotate(12deg); } }
   #start h2 { font-size:clamp(28px,5vw,50px); margin:0; text-align:center; transform:rotate(-1.5deg); color:var(--ink);
               text-shadow:3px 3px 0 #fff; }
-  #start .sub { font-size:clamp(16px,2.2vw,22px); margin:2px 0 20px; text-align:center; }
+  #start h2 span:nth-child(5n+1) { color:var(--red); }   #start h2 span:nth-child(5n+2) { color:var(--blue); }
+  #start h2 span:nth-child(5n+3) { color:var(--green); } #start h2 span:nth-child(5n+4) { color:var(--purple); }
+  #start h2 span:nth-child(5n+5) { color:var(--orange); }
+  #start h2::before, #start h2::after { position:absolute; color:var(--orange); font-size:.42em; text-shadow:2px 2px 0 #fff; }
+  #start h2::before { content:"✦"; left:-.85em; top:.15em; }
+  #start h2::after { content:"✦"; right:-.85em; top:.45em; }
+  #start .sub { font-size:clamp(16px,2.2vw,22px); margin:8px 0 18px; text-align:center; background:#fffef6;
+                border:3px solid var(--ink); border-radius:18px 40px 14px 36px / 28px 14px 32px 18px;
+                padding:4px 16px 6px; box-shadow:3px 3px 0 var(--ink); transform:rotate(.7deg); }
   #subjgrid { display:grid; grid-template-columns:repeat(3,minmax(140px,210px)); gap:18px; }
-  .tile { display:flex; flex-direction:column; align-items:center; gap:2px; padding:14px 8px 12px; font-size:20px; line-height:1.15; }
+  .tile { position:relative; display:flex; flex-direction:column; align-items:center; gap:2px; padding:14px 8px 12px; font-size:20px; line-height:1.15; }
+  .tile::before { content:""; position:absolute; top:-9px; left:50%; width:36px; height:12px; margin-left:-18px;
+                  background:rgba(255,253,242,.88); border:2.5px solid var(--ink); border-radius:2px; transform:rotate(-8deg); }
+  .tile:nth-child(3n)::before { transform:rotate(8deg); background:rgba(255,225,77,.9); }
+  .tile:nth-child(3n+1)::before { background:rgba(255,138,200,.7); }
   .tile .ic { font-size:46px; line-height:1.1; }
   .tile:nth-child(odd) { transform:rotate(-1.2deg); } .tile:nth-child(even) { transform:rotate(1.2deg); }
   .tile:hover { transform:rotate(-3deg) scale(1.09); }
@@ -724,8 +814,9 @@ PAGE = r"""<!doctype html>
   .msg .body > *, .msg .graphs > * { flex:none; margin-top:0; }
   .msg .tools { margin:0; } .msg .tools:empty { display:none; }
   /* the doodly pencil that writes the answer */
+  #send.stop { --bb:var(--orange); color:var(--ink); text-shadow:none; }
   #pencil { position:absolute; left:0; top:0; width:40px; height:90px; pointer-events:none; z-index:6; opacity:0;
-            transform-origin:20px 80px; transform:rotate(32deg); transition:opacity .25s, left .09s linear, top .14s ease-out; }
+            transform-origin:20px 80px; transform:rotate(32deg); transition:opacity .25s; }   /* no left/top tween: that fought the rAF and made the tip jitter */
   #pencil svg { display:block; width:40px; height:90px; overflow:visible; transform-origin:20px 80px; }
   #pencil.writing svg { animation:scribble .32s steps(1,end) infinite; }
   @keyframes scribble { 0% { transform:rotate(-6deg) translate(0,0); } 50% { transform:rotate(5deg) translate(2px,-2px); } 100% { transform:rotate(-6deg) translate(0,0); } }
@@ -738,7 +829,7 @@ PAGE = r"""<!doctype html>
   #sea { display:block; width:100%; height:100%; }               /* CSS size must not follow the hi-dpi backing store */
   html, body { height:100vh; height:100dvh; overflow:hidden; overscroll-behavior:none; }
   body { -webkit-text-size-adjust:100%; }
-  header, #composer, #start { padding-left:max(14px, env(safe-area-inset-left)); padding-right:max(14px, env(safe-area-inset-right)); }
+  header, #composer, #start, #effort { padding-left:max(14px, env(safe-area-inset-left)); padding-right:max(14px, env(safe-area-inset-right)); }
   #composer { padding-bottom:max(10px, env(safe-area-inset-bottom)); }
   #log { -webkit-overflow-scrolling:touch; overscroll-behavior:contain; }
   button, .tile { touch-action:manipulation; -webkit-tap-highlight-color:transparent; }
@@ -764,7 +855,8 @@ PAGE = r"""<!doctype html>
   @media (max-width:640px) {                                     /* phones */
     body { font-size:16px; }
     header h1 { font-size:20px; flex:1 1 auto; }
-    #subj { max-width:60vw; font-size:13px; order:5; }
+    #subj, #effchip { max-width:46vw; font-size:13px; order:5; }
+    #efforttabs button { padding:12px 10px; font-size:15px; min-width:64px; }
     header button { padding:3px 10px; font-size:13px; border-width:3px; box-shadow:2px 2px 0 var(--ink); }
     :root { --ln:30px; --ml:34px; }
     #log { padding:var(--ln) 10px var(--ln) calc(var(--ml) + 10px); }
@@ -777,15 +869,25 @@ PAGE = r"""<!doctype html>
     #seawrap { height:clamp(190px,28dvh,250px); }
     #composer .primary { padding:0 10px; }
     #start h2 { font-size:26px; }
+    #start h2::before, #start h2::after { display:none; }
+    .doodles .anchor, .doodles .boat, .doodles .star { display:none; }
+    .doodles .sun { font-size:36px; top:8px; left:8px; }
+    .doodles .cloud { font-size:32px; top:10px; right:8px; }
+    .doodles .waves { height:32px; }
+    .tile::before { width:26px; height:9px; top:-6px; margin-left:-13px; }
     #sform { padding:16px 16px; }
     #shead { font-size:24px; }
     .tile { padding:10px 4px 8px; font-size:16px; } .tile .ic { font-size:36px; }
     #subjgrid { gap:12px; width:100%; max-width:420px; }
     .srow { flex-direction:column-reverse; } .srow button { width:100%; min-height:44px; }
   }
+  @media (max-width:640px) and (max-height:860px) {              /* phone: corners are full of the title */
+    .doodles .sun, .doodles .cloud { display:none; }
+  }
   @media (max-height:480px) and (orientation:landscape) {        /* phones sideways */
     #seawrap { height:34dvh; }
     #start { justify-content:flex-start; }
+    .doodles .sun, .doodles .cloud, .doodles .star, .doodles .anchor, .doodles .boat { display:none; }
     #term { height:70dvh; }
   }
 </style>
@@ -803,8 +905,10 @@ PAGE = r"""<!doctype html>
 <header>
   <h1 id="title">__NAME__'S BOAT!!</h1>
   <span id="subj"></span>
+  <span id="effchip"></span>
   <div id="status">Connecting...</div>
   <button id="changesub">Change Subject</button>
+  <button id="effortbtn" type="button">Effort</button>
   <button id="termtoggle">Hide Terminal</button>
   <button id="clear">New Trip</button>
 </header>
@@ -841,6 +945,18 @@ PAGE = r"""<!doctype html>
 </main>
 
 <div id="start">
+  <div class="doodles" aria-hidden="true">
+    <span class="sun">☀</span>
+    <span class="cloud">☁</span>
+    <span class="star a">★</span>
+    <span class="star b">★</span>
+    <span class="anchor">⚓</span>
+    <span class="boat">⛵</span>
+    <svg class="waves" viewBox="0 0 1200 70" preserveAspectRatio="none">
+      <path vector-effect="non-scaling-stroke" d="M0 38 Q50 12 100 38 T200 38 T300 38 T400 38 T500 38 T600 38 T700 38 T800 38 T900 38 T1000 38 T1100 38 T1200 38 V70 H0 Z" fill="#4eb4ff" stroke="#2b2b2b" stroke-width="3"/>
+      <path vector-effect="non-scaling-stroke" d="M0 46 Q40 30 80 46 T160 46 T240 46 T320 46 T400 46 T480 46 T560 46 T640 46 T720 46 T800 46 T880 46 T960 46 T1040 46 T1120 46 T1200 46" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+    </svg>
+  </div>
   <h2>WHAT DO YOU NEED HELP WITH??</h2>
   <p class="sub">Pick one and Bobert will sail his boat to the answers!!</p>
   <div id="subjgrid"></div>
@@ -856,11 +972,21 @@ PAGE = r"""<!doctype html>
   <button id="startclose" type="button">Never mind, go back to my boat</button>
 </div>
 
+<div id="effort" class="hidden">
+  <h2>EFFORT LEVEL!!</h2>
+  <p class="sub">How hard should Bobert think before he answers?</p>
+  <div id="efforttabs" role="tablist" aria-label="Effort level"></div>
+  <div id="effortnote"></div>
+  <button id="effortclose" type="button">Close</button>
+</div>
+
 <script>
 const MODEL = "__MODEL__", NAME = "__NAME__";
 const $ = id => document.getElementById(id);
 const log = $("log"), input = $("input"), sendBtn = $("send");
 let busy = false, cur = null, stickToBottom = true;
+const writers = new Set();            // messages the pencil is still writing (declared early so snap can skip them)
+let lastAsk = null;                   // { text, files } so an error can offer Retry / shorter / longer
 
 log.addEventListener("scroll", () => {
   stickToBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -1363,7 +1489,10 @@ function snapGrid() {
   for (const msg of log.querySelectorAll(".msg")) snapMsg(msg, ln);
 }
 let snapQueued = false;
-function snapSoon() { if (snapQueued) return; snapQueued = true; requestAnimationFrame(() => { snapQueued = false; snapGrid(); }); }
+function snapSoon() {
+  if (snapQueued || writers.size) return;                   // pencil is mid-stroke: don't reflow the whole page
+  snapQueued = true; requestAnimationFrame(() => { snapQueued = false; if (!writers.size) snapGrid(); });
+}
 new MutationObserver(snapSoon).observe(log, { childList: true, subtree: true, characterData: true });
 new ResizeObserver(snapSoon).observe(log);
 log.addEventListener("load", snapSoon, true);
@@ -1381,11 +1510,11 @@ function addMsg(kind, label) {
 }
 /* ---------- the pencil writes the answer out, a little at a time ---------- */
 const pencil = $("pencil");
-const writers = new Set();
 let writeFrame = 0, writeLast = 0;
 function startWriting(m) {
   if (m.writing) return;
-  m.writing = true; m.rev = 0; m.carry = 0; m.complete = false; writers.add(m);
+  m.writing = true; m.rev = 0; m.carry = 0; m.complete = false; m.shownCut = null; m.snapKids = -1;
+  writers.add(m); refreshSendBtn();
   if (!writeFrame) { writeLast = performance.now(); writeFrame = requestAnimationFrame(writeTick); }
 }
 function caretRect(body) {                                 // where the last written letter ends
@@ -1405,19 +1534,21 @@ function placePencil(m) {
   pencil.style.opacity = (r.bottom > lr.top + 6 && r.bottom < lr.bottom + 4) ? "1" : "0";
 }
 function finishWriting(m) {
-  writers.delete(m); m.writing = false;
+  writers.delete(m); m.writing = false; m.shownCut = null;
   m.el.classList.remove("streaming"); paint(m);
-  autoRunPlots(m);
+  if (!m.stopped) autoRunPlots(m);
+  refreshSendBtn();
+  if (!writers.size) snapSoon();                               // one clean grid pass after the pencil lifts
 }
 function writeTick(ts) {
   writeFrame = 0;
-  const dt = Math.min(0.1, (ts - writeLast) / 1000); writeLast = ts;
+  const dt = Math.min(0.05, (ts - writeLast) / 1000); writeLast = ts;  // clamp spikes so a hitch doesn't dump a huge step
   let tracked = null;
   for (const m of [...writers]) {
     if (!m.el.isConnected) { writers.delete(m); continue; }
     const backlog = m.text.length - m.rev;
     if (backlog > 0) {
-      m.carry += Math.min(260, 35 + backlog * 0.35) * dt;           // steady handwriting pace, hurries when far behind
+      m.carry += Math.min(180, 28 + backlog * 0.28) * dt;           // steady handwriting; less bursty than before
       const step = Math.floor(m.carry);
       if (step > 0) { m.carry -= step; m.rev = Math.min(m.text.length, m.rev + step); paint(m); }
     } else if (m.complete) { finishWriting(m); continue; }
@@ -1429,7 +1560,10 @@ function writeTick(ts) {
 }
 
 function paint(m) {
-  m.body.innerHTML = markdown(m.writing ? safeCut(m.text, m.rev) : m.text);
+  const cut = m.writing ? safeCut(m.text, m.rev) : m.text;
+  if (m.writing && cut === m.shownCut) { scrollDown(); return; }   // held for math/fence: don't thrash the DOM
+  m.shownCut = cut;
+  m.body.innerHTML = markdown(cut);
   m.graphs.innerHTML = "";
   for (const g of (m.writing ? [] : m.pending)) {
     if (m.text.includes(g.path)) continue;
@@ -1437,7 +1571,11 @@ function paint(m) {
     d.innerHTML = `<img src="${esc(g.url)}" alt="graph">`;
     m.graphs.appendChild(d);
   }
-  snapMsg(m.el);                  // re-pad to the ruled lines in the same frame, so nothing jumps up and down
+  if (!m.writing) snapMsg(m.el);
+  else {
+    const n = m.body.children.length;
+    if (n !== m.snapKids) { m.snapKids = n; snapMsg(m.el); }       // snap only when a new block appears, not every letter
+  }
   scrollDown();
 }
 let paintQueued = false;
@@ -1505,10 +1643,31 @@ setInterval(() => {
   }
 }, 5000);
 
+/* Send turns into STOP while Bobert is generating or the pencil is still writing (and nothing new is typed) */
+function refreshSendBtn() {
+  const stopping = busy || (writers.size > 0 && !input.value.trim() && !(typeof attachments !== "undefined" && attachments.length));
+  sendBtn.textContent = stopping ? "STOP!!" : "SEND!!"; sendBtn.classList.toggle("stop", stopping);
+  sendBtn.dataset.mode = stopping ? "stop" : "send";
+}
+function stopWriting() {                                   // the pencil stops where it is
+  for (const m of writers) {
+    if (m.stopped) continue;
+    m.stopped = true;
+    const kept = safeCut(m.text, m.rev).replace(/\s+$/, "");
+    m.text = kept + (kept ? "\n\n" : "") + "(stopped!!)"; m.rev = Math.min(m.rev, kept.length); m.complete = true;
+  }
+}
+async function stopAnswer() {
+  stopWriting();
+  if (cur) cur.stopped = true;                             // ignore any text still on its way
+  if (busy) { try { await fetch("/api/cancel", { method: "POST" }); } catch (e) {} }
+  refreshSendBtn();
+}
+input.addEventListener("input", refreshSendBtn);
 function setBusy(v) {
-  busy = v; sendBtn.disabled = v; $("clear").disabled = v; lastEvent = Date.now();
-  sendBtn.textContent = v ? "Sailing!!" : "SEND!!"; $("attach").disabled = v;
-  if (!v) { $("status").textContent = `Boat is ready!!  |  Brain: ${MODEL}`; input.focus(); }
+  busy = v; $("clear").disabled = v; lastEvent = Date.now(); $("attach").disabled = v;
+  $("changesub").disabled = v; $("effortbtn").disabled = v; refreshSendBtn();
+  if (!v) { $("status").textContent = `Boat is ready!!  |  Brain: ${MODEL}  |  Effort: ${effortLabel(effort)}`; input.focus(); }
 }
 
 /* ---------- terminal ---------- */
@@ -1543,15 +1702,18 @@ function connect() {
     }
     switch (d.type) {
       case "hello": setCwd(d.cwd); setBusy(d.busy);
+                    if (d.effort) applyEffort(d.effort, false);
                     if (d.subject && d.subject.key) { if (!sameSubject(subject, d.subject)) applySubject(d.subject); }
                     else if (!subject) openStart();
                     break;
       case "subject": if (!sameSubject(subject, d)) applySubject(d); break;
+      case "effort": applyEffort(d.effort, false); break;
       case "start": if (!cur) cur = addMsg("bot", NAME.toUpperCase());
                     if (!Sea.active()) Sea.depart("a question from another deck", cur);
                     setBusy(true);
                     $("status").textContent = `${NAME} is sailing the boat!!`; break;
       case "chunk": if (!cur) cur = addMsg("bot", NAME.toUpperCase());
+                    if (cur.stopped) break;
                     cur.text += d.text; Sea.chunk(d.text.length); startWriting(cur); break;
       case "status": $("status").textContent = d.text; Sea.bump();
                      if (cur) cur.tools.textContent = d.text; break;
@@ -1559,7 +1721,12 @@ function connect() {
                     Sea.bump(); cur.pending.push({ path: d.path, url: d.url }); schedulePaint(); break;
       case "terminal": term(d.text, d.tag); break;
       case "cwd": setCwd(d.cwd); break;
+      case "cancelled":
+        Sea.cancel();
+        if (cur && !cur.text) cur.el.remove();
+        cur = null; setBusy(false); $("status").textContent = "Stopped. Ask me something else!"; break;
       case "done":
+        if (cur && cur.stopped) { cur = null; setBusy(false); setCwd(d.cwd); break; }      // finished after you pressed stop
         if (!cur) cur = addMsg("bot", NAME.toUpperCase());
         if (d.text && d.text.trim()) cur.text = d.text;
         Sea.arrive();
@@ -1573,8 +1740,7 @@ function connect() {
         if (cur && !cur.text) cur.el.remove();
         else if (cur && cur.writing) cur.complete = true;                          // let the pencil finish what it has
         cur = null;
-        { const m = addMsg("err", "OH NO!! (Error)");
-          m.body.textContent = `Endpoint: ${d.endpoint}\nDetails: ${d.text}`; }
+        showError(d.endpoint, d.text);
         setBusy(false); break;
     }
   };
@@ -1635,7 +1801,52 @@ input.addEventListener("paste", e => {
   if (files.length) { e.preventDefault(); addFiles(files); }
 });
 
+/* ---------- errors / retry ---------- */
+function showError(endpoint, details) {
+  const m = addMsg("err", "OH NO!! (Error)");
+  const detail = `Endpoint: ${endpoint || "?"}\nDetails: ${details || "unknown"}`;
+  const detailEl = document.createElement("div");
+  detailEl.style.whiteSpace = "pre-wrap";
+  detailEl.textContent = detail;
+  m.body.appendChild(detailEl);
+  if (lastAsk) {
+    const bar = document.createElement("div");
+    bar.className = "retrybar";
+    bar.innerHTML =
+      `<button type="button" data-retry="same">Retry</button>` +
+      `<button type="button" class="alt" data-retry="shorter">Retry shorter</button>` +
+      `<button type="button" class="long" data-retry="longer">Retry longer</button>`;
+    m.body.appendChild(bar);
+  }
+  scrollDown();
+}
+async function retryAsk(mode, errEl) {
+  if (busy || !lastAsk) return;
+  if (errEl) errEl.remove();
+  const hint = mode === "shorter"
+    ? "\n\n[Please give a shorter, more concise answer this time.]"
+    : mode === "longer"
+      ? "\n\n[Please give a longer, more detailed answer this time.]"
+      : "";
+  await postAsk(lastAsk.text + hint, lastAsk.files, lastAsk.label || lastAsk.text);
+}
+log.addEventListener("click", e => {
+  const b = e.target.closest("[data-retry]"); if (!b) return;
+  retryAsk(b.dataset.retry, b.closest(".msg.err"));
+});
+
 /* ---------- send ---------- */
+async function postAsk(text, files, sailLabel) {
+  cur = addMsg("bot", NAME.toUpperCase());
+  Sea.depart(sailLabel || text || (files && files.length ? "attachments" : "a question"), cur);
+  setBusy(true);
+  const r = await fetch("/api/chat", { method: "POST", headers: {"Content-Type":"application/json"},
+                                       body: JSON.stringify({ message: text, files: files || [] }) });
+  if (!r.ok) {
+    Sea.cancel(); cur.el.remove(); cur = null; setBusy(false);
+    showError("chat", await r.text());
+  }
+}
 async function send() {
   const text = input.value.trim();
   if (busy) return;
@@ -1644,24 +1855,80 @@ async function send() {
   if (!text && !ready.length) return;
   input.value = ""; input.style.height = "auto";
   attachments = []; renderChips();
+  const fileInfos = ready.map(a => a.info);
+  lastAsk = { text, files: fileInfos, label: text || ready.map(a => a.name).join(", ") };
   const u = addMsg("you", "YOU");
   u.body.innerHTML = (text ? "<p>" + esc(text).replace(/\n/g, "<br>") + "</p>" : "") +
     (ready.length ? '<div class="files">' + ready.map(a =>
       `<div class="chip">${a.local ? `<img src="${a.local}" alt="">` : "&#128196;"}<span>${esc(a.name)} &middot; ${fmtSize(a.size)}</span></div>`
     ).join("") + "</div>" : "");
-  cur = addMsg("bot", NAME.toUpperCase());
-  Sea.depart(text || ready.map(a => a.name).join(", "), cur);
-  setBusy(true);
-  const r = await fetch("/api/chat", { method: "POST", headers: {"Content-Type":"application/json"},
-                                       body: JSON.stringify({ message: text, files: ready.map(a => a.info) }) });
-  if (!r.ok) {
-    Sea.cancel(); cur.el.remove(); cur = null; setBusy(false);
-    const m = addMsg("err", "OH NO!! (Error)"); m.body.textContent = await r.text();
-  }
+  await postAsk(text, fileInfos, lastAsk.label);
 }
-$("composer").addEventListener("submit", e => { e.preventDefault(); send(); });
+$("composer").addEventListener("submit", e => {
+  e.preventDefault();
+  if (sendBtn.dataset.mode === "stop") stopAnswer(); else send();
+});
 input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
 input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 180) + "px"; });
+/* ---------- effort level tab ---------- */
+const EFFORTS = [
+  { key: "none",   label: "Quick",  note: "Answers fast. Light thinking." },
+  { key: "low",    label: "Low",    note: "A little thinking. Good for easy questions." },
+  { key: "medium", label: "Medium", note: "Solid thinking. The usual setting." },
+  { key: "high",   label: "High",   note: "Thinks harder. Better for tough problems." },
+  { key: "max",    label: "Max",    note: "Thinks as hard as it can. Slowest." },
+];
+let effort = "medium";
+const effortEl = $("effort"), effortTabs = $("efforttabs");
+const effortLabel = key => (EFFORTS.find(e => e.key === key) || EFFORTS[2]).label;
+effortTabs.innerHTML = EFFORTS.map(e =>
+  `<button type="button" role="tab" data-effort="${e.key}" style="--bb:${e.key === "medium" ? "var(--yellow)" : "#fff"}">${esc(e.label)}</button>`
+).join("");
+function paintEffortTabs() {
+  for (const b of effortTabs.querySelectorAll("[data-effort]")) {
+    const on = b.dataset.effort === effort;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", on ? "true" : "false");
+  }
+  const info = EFFORTS.find(e => e.key === effort) || EFFORTS[2];
+  $("effortnote").textContent = info.note;
+  const chip = $("effchip");
+  chip.textContent = "Effort: " + info.label;
+  chip.style.display = "inline-block";
+}
+function applyEffort(level, refreshStatus) {
+  effort = EFFORTS.some(e => e.key === level) ? level : "medium";
+  paintEffortTabs();
+  if (refreshStatus !== false && !busy)
+    $("status").textContent = `Boat is ready!!  |  Brain: ${MODEL}  |  Effort: ${effortLabel(effort)}`;
+}
+function openEffort() {
+  if (busy) return;
+  paintEffortTabs();
+  effortEl.classList.remove("hidden");
+}
+$("effortbtn").onclick = openEffort;
+$("effortclose").onclick = () => effortEl.classList.add("hidden");
+effortTabs.addEventListener("click", async e => {
+  const b = e.target.closest("[data-effort]"); if (!b || busy) return;
+  const next = b.dataset.effort;
+  if (next === effort) { effortEl.classList.add("hidden"); return; }
+  for (const x of effortTabs.querySelectorAll("button")) x.disabled = true;
+  try {
+    const r = await fetch("/api/effort", { method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({ effort: next }) });
+    if (!r.ok) throw new Error(await r.text());
+    const d = await r.json();
+    applyEffort(d.effort);
+    effortEl.classList.add("hidden");
+  } catch (err) {
+    $("effortnote").textContent = "Oh no: " + err.message;
+  } finally {
+    for (const x of effortTabs.querySelectorAll("button")) x.disabled = false;
+  }
+});
+paintEffortTabs();
+
 /* ---------- subjects / start screen ---------- */
 const SUBJECTS = [
   { key: "math", label: "Math", icon: "➕", color: "#ff8a8a", ask: "What kind of math? (optional)", ph: "fractions, algebra, geometry...", req: false,
@@ -1768,18 +2035,19 @@ function applySubject(s) {
   startEl.classList.add("hidden");
   const chip = $("subj"); chip.textContent = info.icon + " " + info.label + (s.detail ? ": " + s.detail : ""); chip.style.display = "inline-block";
   input.placeholder = window.innerWidth < 640 ? "Ask a " + info.label + " question" : "type a " + info.label + " question here...";
-  Sea.reset(); log.innerHTML = ""; cur = null; welcome(); input.focus();
+  Sea.reset(); log.innerHTML = ""; cur = null; lastAsk = null; welcome(); input.focus();
 }
 log.addEventListener("click", e => { const b = e.target.closest("[data-ex]"); if (b) { input.value = b.dataset.ex; input.focus(); } });
 
 $("clear").onclick = async () => {
   if (busy) return;
   await fetch("/api/clear", { method: "POST" });
-  Sea.reset(); log.innerHTML = ""; cur = null;
+  Sea.reset(); log.innerHTML = ""; cur = null; lastAsk = null;
   if (subject) welcome(); else { const m = addMsg("bot", NAME.toUpperCase()); m.body.innerHTML = "<p>New trip!! Ask me more stuff!!</p>"; }
 };
 
 { const t = $("title"); t.innerHTML = [...t.textContent.toUpperCase()].map(c => `<span>${esc(c)}</span>`).join(""); }
+{ const h = document.querySelector("#start h2"); h.innerHTML = [...h.textContent].map(c => `<span>${esc(c)}</span>`).join(""); }
 term("Chalkboard ready. I write my commands here, or you can type below.\n", "term_muted");
 connect();
 input.focus();

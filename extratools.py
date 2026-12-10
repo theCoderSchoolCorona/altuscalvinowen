@@ -949,11 +949,6 @@ EXTRA_TOOLS = [
     show_graph,
     run_python,
     run_command,
-    read_file,
-    write_file,
-    edit_file,
-    insert_text,
-    list_dir,
-    find_files,
-    search_code,
+    # File read/write tools are intentionally not offered to the model:
+    # read_file, write_file, edit_file, insert_text, list_dir, find_files, search_code
 ]
